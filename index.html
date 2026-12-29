@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta name="theme-color" content="#0b1220" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Walsall Routes" />
+  <title>Walsall City Route Trainer · v5 PWA</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-badge">WA</div>
+      <div style="min-width:0;">
+        <div class="brand-title">Walsall City Route Trainer</div>
+        <div class="brand-sub">
+          <span>51 · X51 · 936 · 937 · 997 · 998</span>
+          <span class="ver-pill">v5 LIVE OSM</span>
+        </div>
+      </div>
+    </div>
+    <button id="themeBtn" class="icon-btn" title="Toggle Dark/Light Theme" aria-label="Toggle theme">☀️</button>
+  </header>
+
+  <main class="app-main">
+    <section id="tab-map" class="tab-panel active">
+      <div class="panel-card">
+        <div class="route-pills route-pills-slot"></div>
+
+        <div class="dir-row">
+          <div class="seg-group">
+            <button class="seg-btn active" data-dir="outbound">Outbound</button>
+            <button class="seg-btn" data-dir="inbound">Inbound</button>
+          </div>
+          <div id="progressStat" class="progress-stat"><strong>0 / 0</strong> stops learned (0%)</div>
+        </div>
+
+        <div class="basemap-row">
+          <button class="bm-btn active" data-bm="dark">Dark Streets</button>
+          <button class="bm-btn" data-bm="sat">Satellite</button>
+          <button class="bm-btn" data-bm="light">Light</button>
+          <button class="bm-btn" data-bm="topo">Topo</button>
+        </div>
+
+        <div class="filter-strip">
+          <div class="seg-group">
+            <button class="seg-btn active" data-filter="all">All Stops</button>
+            <button class="seg-btn" data-filter="timing">Timing</button>
+            <button class="seg-btn" data-filter="unlearned">Unlearned</button>
+          </div>
+          <button id="syncPill" class="sync-pill" title="Sync exact roads &amp; all stops from OpenStreetMap">
+            <span class="dot"></span>
+            <span id="syncPillText">Tap to sync live OSM</span>
+          </button>
+        </div>
+
+        <div class="filter-strip" style="margin-bottom:6px;">
+          <span style="font-size:11px;color:var(--muted);font-weight:600;">Stop pin numbers:</span>
+          <div class="seg-group">
+            <button class="seg-btn active" data-num="auto">Auto (on zoom)</button>
+            <button class="seg-btn" data-num="always">Always Show</button>
+          </div>
+        </div>
+
+        <div id="x51ToggleRow" class="x51-toggle-row">
+          <span style="font-size:11.5px;color:var(--muted);font-weight:600;">X51 section:</span>
+          <div class="seg-group">
+            <button class="seg-btn active" data-x51="walsall">B'ham ↔ Walsall</button>
+            <button class="seg-btn" data-x51="cannock">Full to Cannock</button>
+          </div>
+        </div>
+
+        <div id="mapShell" class="map-shell map-dark-tiles" style="margin-top:6px;">
+          <div id="map"></div>
+          <div class="map-actions">
+            <button id="fitBtn" class="map-fab">Fit Route</button>
+            <button id="gpsBtn" class="map-fab">My GPS</button>
+            <button id="logBtn" class="map-fab">+ Log Cue</button>
+          </div>
+          <div id="mapBanner" class="map-banner hidden"></div>
+        </div>
+
+        <div id="mapInfoBox" class="info-box"></div>
+      </div>
+    </section>
+
+    <section id="tab-stops" class="tab-panel">
+      <div class="panel-card">
+        <div class="route-pills route-pills-slot"></div>
+        <div class="dir-row">
+          <div class="seg-group">
+            <button class="seg-btn active" data-dir="outbound">Outbound</button>
+            <button class="seg-btn" data-dir="inbound">Inbound</button>
+          </div>
+          <div class="seg-group">
+            <button class="seg-btn active" data-filter="all">All</button>
+            <button class="seg-btn" data-filter="timing">Timing</button>
+            <button class="seg-btn" data-filter="unlearned">Unlearned</button>
+          </div>
+        </div>
+        <input id="stopSearch" class="search-input" type="search" placeholder="Search stop name, stand (PQ8, Stand A), or street…" />
+        <div id="stopsProgTxt" class="progress-stat">0 / 0 stops learned (0%)</div>
+        <div class="progress-bar"><div id="stopsProgFill" class="progress-fill" style="width:0%;"></div></div>
+        <div id="stopsBackupWarn" class="info-box" style="display:none;margin-bottom:8px;"></div>
+        <div id="stopListContainer" class="stop-list"></div>
+      </div>
+    </section>
+
+    <section id="tab-cards" class="tab-panel">
+      <div class="panel-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <strong style="font-size:15px;">Route &amp; Split Flashcards</strong>
+          <select id="fcFilter" class="field-select" style="width:auto;padding:5px 9px;font-size:12px;">
+            <option value="ALL">All Routes</option>
+            <option value="51">51</option>
+            <option value="X51">X51</option>
+            <option value="936">936</option>
+            <option value="937">937</option>
+            <option value="997">997</option>
+            <option value="998">998</option>
+          </select>
+        </div>
+        <div id="fcMeta" class="progress-stat" style="margin-top:6px;">Card 1 of 14</div>
+        <div id="fcCard" class="flashcard">
+          <div id="fcTag" class="fc-tag">ROUTE 51</div>
+          <div id="fcQ" class="fc-q">Loading…</div>
+          <div id="fcHint" style="font-size:11.5px;color:var(--muted);margin-top:12px;">Tap card to reveal answer</div>
+          <div id="fcA" class="fc-a" style="display:none;"></div>
+        </div>
+        <div class="btn-row">
+          <button id="fcPrev" class="btn">← Prev</button>
+          <button id="fcNext" class="btn primary">Next →</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-quiz" class="tab-panel">
+      <div class="panel-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:15px;">Stand &amp; Split Quiz</strong>
+          <span id="quizMeta" class="progress-stat">Question 1 / 12</span>
+        </div>
+        <div id="quizQ" style="font-size:15px;font-weight:700;margin:12px 0;"></div>
+        <div id="quizOpts"></div>
+        <div id="quizExp" class="info-box" style="min-height:40px;margin-bottom:10px;"></div>
+        <div class="btn-row">
+          <button id="quizReset" class="btn">Restart</button>
+          <button id="quizNext" class="btn primary">Next Question →</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-notes" class="tab-panel">
+      <div class="panel-card">
+        <strong style="font-size:15px;">Key Stands &amp; Split Cheatsheet</strong>
+        <table class="split-table">
+          <thead>
+            <tr><th>Route</th><th>B'ham Stop</th><th>Wellhead Ln</th><th>Outer / Stand</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>51</strong></td><td>Dale End (PQ9)</td><td>Via Walsall Rd (PA)</td><td>Walsall Stand A</td></tr>
+            <tr><td><strong>X51</strong></td><td>Old Square (PQ8)</td><td>Express (skips)</td><td>Stand B / F (→Cannock)</td></tr>
+            <tr><td><strong>936</strong></td><td>Old Square (PQ8)</td><td>Stop PH (Kingst.)</td><td>Walsall Stand C</td></tr>
+            <tr><td><strong>937</strong></td><td>Old Square (PQ8)</td><td>Stop PH (Kingst.)</td><td>Brownhills West</td></tr>
+            <tr><td><strong>997</strong></td><td>Old Square (PQ8)</td><td>Stop PG (Old Osc.)</td><td>Walsall Stand L</td></tr>
+            <tr><td><strong>998</strong></td><td>Old Square (PQ8)</td><td>Stop PG (Old Osc.)</td><td>Streetly Hardwick Rd</td></tr>
+          </tbody>
+        </table>
+        <div class="info-box" style="margin-top:8px;">
+          <strong>Walsall Garage:</strong> Carl Street, Birchills, Walsall, WS2 7BE · <span id="hazardCountTxt">0 GPS hazard pins saved</span>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <strong style="font-size:15px;">Route Learning Notes</strong>
+        <label class="field-label">Route</label>
+        <select id="newNoteRoute" class="field-select" style="margin-bottom:6px;">
+          <option value="ALL">All Routes</option>
+          <option value="51">51</option>
+          <option value="X51">X51</option>
+          <option value="936">936</option>
+          <option value="937">937</option>
+          <option value="997">997</option>
+          <option value="998">998</option>
+        </select>
+        <textarea id="newNoteText" class="note-ta" placeholder="e.g. Watch tight kerb turning out of Aldridge Shopping Centre…"></textarea>
+        <button id="addNoteBtn" class="btn primary" style="width:100%;margin-bottom:10px;">Save Note</button>
+        <div id="journalList"></div>
+      </div>
+    </section>
+
+    <section id="tab-install" class="tab-panel">
+      <div class="panel-card">
+        <strong style="font-size:15px;">Offline Road &amp; Stop Cache</strong>
+        <div id="cacheStatusBox" class="info-box" style="margin:8px 0;"></div>
+        <div class="btn-row" style="margin-bottom:8px;">
+          <button id="syncCacheBtn" class="btn primary">Sync All 6 Routes Now</button>
+          <button id="clearCacheBtn" class="btn">Clear OSM Cache</button>
+        </div>
+        <div class="btn-row">
+          <button id="exportBtn" class="btn ok">Export Backup (.json)</button>
+          <label class="btn" style="text-align:center;cursor:pointer;">
+            Import Backup
+            <input id="importFile" type="file" accept="application/json" style="display:none;" />
+          </label>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <strong style="font-size:15px;">Install on iPhone (Safari PWA)</strong>
+        <ol class="step-list">
+          <li>Unzip and host the folder over <strong>HTTPS</strong> (e.g., <strong>Netlify Drop</strong>, Cloudflare Pages, or GitHub Pages). HTTPS ensures OpenStreetMap Overpass accepts the live road sync and iOS enables GPS &amp; offline caching.</li>
+          <li>Open your HTTPS link in <strong>Safari</strong> while on Wi-Fi or 4G — wait ~3 seconds until the status pill turns green: <strong>OSM Exact Roads</strong>.</li>
+          <li>Tap <strong>Share</strong> → <strong>Add to Home Screen</strong> → <strong>Add</strong>.</li>
+          <li>Launch <strong>Walsall Routes</strong> from your Home Screen. Exact roads, all bus stops, learned checkboxes, notes &amp; hazard pins stay cached offline.</li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-tab="map"><span class="ico">🗺</span><span>Map</span></button>
+    <button class="nav-btn" data-tab="stops"><span class="ico">🚏</span><span>Stops</span></button>
+    <button class="nav-btn" data-tab="cards"><span class="ico">🗂</span><span>Cards</span></button>
+    <button class="nav-btn" data-tab="quiz"><span class="ico">❓</span><span>Quiz</span></button>
+    <button class="nav-btn" data-tab="notes"><span class="ico">📝</span><span>Notes</span></button>
+    <button class="nav-btn" data-tab="install"><span class="ico">📲</span><span>Install</span></button>
+  </nav>
+
+  <div id="modalBackdrop" class="modal-backdrop">
+    <div class="modal-sheet">
+      <h3 id="modalTitle">Modal</h3>
+      <div id="modalBody"></div>
+      <div class="btn-row" style="margin-top:12px;">
+        <button id="modalCancelBtn" class="btn">Cancel</button>
+        <button id="modalSaveBtn" class="btn primary">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="./routes-data.js"></script>
+  <script src="./osm-sync.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

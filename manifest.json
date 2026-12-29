@@ -1,0 +1,25 @@
+{
+  "name": "Walsall City Route Trainer v5",
+  "short_name": "Walsall Routes",
+  "description": "Exact OpenStreetMap road geometry & full bus stop trainer for West Midlands routes 51, X51, 936, 937, 997 & 998.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b1220",
+  "theme_color": "#0b1220",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
