@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'wcrt-v5-shell-2';
-const TILE_CACHE = 'wcrt-v5-tiles-1';
+const SHELL_CACHE = 'wcrt-v6-shell-2';
+const TILE_CACHE = 'wcrt-v6-tiles-1';
 const SHELL_ASSETS = [
   './',
   './index.html',
