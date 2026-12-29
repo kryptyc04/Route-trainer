@@ -40,6 +40,10 @@
     try { localStorage.setItem(k, JSON.stringify(v)); } catch {}
   }
 
+  function hasLatLon(s) {
+    return Boolean(s && typeof s.lat === 'number' && typeof s.lon === 'number' && isFinite(s.lat) && isFinite(s.lon));
+  }
+
   function toast(msg, ms = 2600) {
     const el = document.getElementById('toast');
     if (!el) return;
@@ -62,45 +66,54 @@
   }
 
   function cacheStats(cache) {
-    let dirsWithSegs = 0, dirsWithStops = 0, totalStops = 0;
-    if (!cache || !cache.routes) return { dirsWithSegs, dirsWithStops, totalStops };
+    let dirsWithSegs = 0, osmExact = 0, osmShared = 0, osrmSnapped = 0, gpsStops = 0, totalStops = 0;
+    if (!cache || !cache.routes) return { dirsWithSegs, osmExact, osmShared, osrmSnapped, gpsStops, totalStops };
     for (const ref of window.ROUTE_ORDER) {
       for (const dir of ['outbound', 'inbound']) {
         const r = cache.routes[ref] && cache.routes[ref][dir];
         if (!r) continue;
         if (r.segments && r.segments.length) dirsWithSegs++;
-        if (r.stops && r.stops.length) { dirsWithStops++; totalStops += r.stops.length; }
+        if (r.geometrySource === 'osm') osmExact++;
+        else if (r.geometrySource === 'osm_shared') osmShared++;
+        else if (r.geometrySource === 'osrm') osrmSnapped++;
+        const stList = r.stops || [];
+        totalStops += stList.length;
+        gpsStops += stList.filter(hasLatLon).length;
       }
     }
-    return { dirsWithSegs, dirsWithStops, totalStops };
+    return { dirsWithSegs, osmExact, osmShared, osrmSnapped, gpsStops, totalStops };
   }
 
   function getRoutePayload(ref, dir) {
     const fb = window.ROUTES_FALLBACK[ref];
     const cached = state.osmCache && state.osmCache.routes && state.osmCache.routes[ref] && state.osmCache.routes[ref][dir];
-    const hasLiveStops = cached && Array.isArray(cached.stops) && cached.stops.length >= 2;
+    const hasCachedStops = cached && Array.isArray(cached.stops) && cached.stops.length >= 2;
     const hasLiveSegs = cached && Array.isArray(cached.segments) && cached.segments.length > 0;
-    if (hasLiveStops || hasLiveSegs) {
-      let stops = hasLiveStops ? cached.stops : (fb[dir] || []).map(s => ({ ...s }));
+    if (hasCachedStops || hasLiveSegs) {
+      let stops = hasCachedStops ? cached.stops : (fb[dir] || []).map(s => ({ ...s }));
       let segments = hasLiveSegs ? cached.segments : [];
       if (ref === 'X51' && state.x51Mode === 'walsall') {
-        const sliced = window.OsmSync.sliceX51AtWalsall(hasLiveStops ? stops : [], segments, dir);
-        if (hasLiveStops) stops = sliced.stops;
+        const sliced = window.OsmSync.sliceX51AtWalsall(stops, segments, dir);
+        stops = sliced.stops;
         segments = sliced.segments;
       }
+      const gpsCount = stops.filter(hasLatLon).length;
+      const src = cached.geometrySource || 'none';
       return {
         ref, dir, color: fb.color, stops, segments,
-        source: cached.geometrySource === 'osm' ? 'osm' : (cached.geometrySource === 'osrm' ? 'osrm' : 'osm_no_geom'),
+        source: (src === 'osm' || src === 'osm_shared' || src === 'osrm') ? src : 'none',
+        stopSource: cached.stopSource || 'none',
         relId: cached.relId || null,
-        hasCoords: Boolean(hasLiveStops),
-        complete: hasLiveStops ? true : Boolean(fb[dir + 'Complete'])
+        gpsCount,
+        hasCoords: gpsCount > 0,
+        complete: cached.stopSource === 'osm_rel' ? true : Boolean(fb[dir + 'Complete'])
       };
     }
     return {
       ref, dir, color: fb.color,
       stops: (fb[dir] || []).map(s => ({ ...s })),
-      segments: [], source: 'fallback', relId: null,
-      hasCoords: false, complete: Boolean(fb[dir + 'Complete'])
+      segments: [], source: 'fallback', stopSource: 'none', relId: null,
+      gpsCount: 0, hasCoords: false, complete: Boolean(fb[dir + 'Complete'])
     };
   }
 
@@ -109,9 +122,7 @@
     const cur = getRoutePayload(state.selectedRoute, state.dir);
     if ((cur.segments && cur.segments.length) || cur.hasCoords) return;
     const cs = cacheStats(state.osmCache);
-    if (cs.dirsWithSegs > 0 || cs.dirsWithStops > 0) {
-      state.selectedRoute = 'ALL';
-    }
+    if (cs.dirsWithSegs > 0 || cs.gpsStops > 0) state.selectedRoute = 'ALL';
   }
 
   function activeRouteRefs() {
@@ -125,7 +136,6 @@
     if (btn) btn.textContent = t === 'light' ? '🌙' : '☀️';
   }
 
-  // ---- Map setup (safe when offline without Leaflet CDN) ----
   let map = null;
   let baseLayers = {};
   let activeBaseLayerGroup = null;
@@ -211,8 +221,8 @@
             boundsPts.push(seg[i]);
           }
         }
-      } else if (p.hasCoords && p.stops.length) {
-        for (const s of p.stops) boundsPts.push([s.lat, s.lon]);
+      } else if (p.hasCoords) {
+        for (const s of p.stops) if (hasLatLon(s)) boundsPts.push([s.lat, s.lon]);
       }
     }
 
@@ -260,6 +270,7 @@
       if (!p.hasCoords) continue;
 
       p.stops.forEach((s, idx) => {
+        if (!hasLatLon(s)) return;
         const key = stopKey(ref, s);
         const isLearned = Boolean(state.learned[key]);
         if (state.stopFilter === 'timing' && !s.timing) return;
@@ -336,34 +347,31 @@
     if (x51Row) x51Row.classList.toggle('show', state.selectedRoute === 'X51');
 
     const refs = activeRouteRefs();
-    let totalStops = 0, learnedStops = 0, osmExact = 0, osrmSnapped = 0, anyCoords = 0;
+    let totalStops = 0, learnedStops = 0, gpsStops = 0, osmExact = 0, osmShared = 0, osrmSnapped = 0;
     for (const ref of refs) {
       const p = getRoutePayload(ref, state.dir);
       totalStops += p.stops.length;
+      gpsStops += p.gpsCount;
       if (p.source === 'osm') osmExact++;
+      if (p.source === 'osm_shared') osmShared++;
       if (p.source === 'osrm') osrmSnapped++;
-      if (p.hasCoords) anyCoords++;
       for (const s of p.stops) if (state.learned[stopKey(ref, s)]) learnedStops++;
     }
     const pct = totalStops ? Math.round((learnedStops / totalStops) * 100) : 0;
     document.getElementById('progressStat').innerHTML = `<strong>${learnedStops} / ${totalStops}</strong> stops learned (${pct}%)`;
 
+    const totalLines = osmExact + osmShared + osrmSnapped;
     syncPill.classList.remove('live', 'syncing', 'err');
     if (state.syncStatus === 'syncing') {
       syncPill.classList.add('syncing');
       syncText.textContent = state.syncMessage || 'Syncing OSM…';
-    } else if (osmExact === refs.length && refs.length > 0) {
+    } else if (totalLines === refs.length && refs.length > 0 && gpsStops > 0) {
       syncPill.classList.add('live');
-      syncText.textContent = anyCoords ? `OSM Exact Roads · ${totalStops} stops` : `OSM Roads (0 GPS stops)`;
-    } else if (osmExact + osrmSnapped === refs.length && refs.length > 0) {
+      const kind = osrmSnapped > 0 ? 'OSM + OSRM' : (osmShared > 0 ? 'OSM Shared' : 'OSM Exact');
+      syncText.textContent = `${kind} · ${gpsStops}/${totalStops} GPS stops`;
+    } else if (totalLines > 0) {
       syncPill.classList.add('live');
-      syncText.textContent = `Road-Snapped · ${totalStops} stops`;
-    } else if (osmExact + osrmSnapped > 0) {
-      syncPill.classList.add('live');
-      syncText.textContent = `${osmExact + osrmSnapped}/${refs.length} roads · ${anyCoords} GPS stop sets`;
-    } else if (anyCoords > 0) {
-      syncPill.classList.add('live');
-      syncText.textContent = `${anyCoords}/${refs.length} GPS stops (no lines)`;
+      syncText.textContent = `${totalLines}/${refs.length} roads · ${gpsStops}/${totalStops} GPS stops`;
     } else if (state.syncStatus === 'err') {
       syncPill.classList.add('err');
       syncText.textContent = 'Sync failed · Tap to retry';
@@ -383,26 +391,18 @@
       } else {
         banner.classList.add('hidden');
       }
-    } else if (osmExact + osrmSnapped === 0) {
+    } else if (totalLines === 0) {
       banner.classList.remove('hidden');
       if (state.syncStatus === 'syncing') {
-        banner.innerHTML = `<div>⏳ ${escHtml(state.syncMessage || 'Fetching exact road geometry & all stops from OpenStreetMap…')}</div>`;
+        banner.innerHTML = `<div>⏳ ${escHtml(state.syncMessage || 'Fetching road lines & real NaPTAN bus stops…')}</div>`;
       } else if (state.syncStatus === 'err') {
         banner.innerHTML =
           `<div>⚠️ <strong>${escHtml(state.syncMessage || 'Sync failed')}</strong></div>` +
           `<button class="mini-btn" id="bannerSyncBtn">Retry</button>`;
         document.getElementById('bannerSyncBtn').onclick = () => runSync(true);
-      } else if (anyCoords > 0) {
-        banner.innerHTML =
-          `<div>GPS stop pins loaded, but road lines are missing for this view. Tap Sync to retry.</div>` +
-          `<button class="mini-btn" id="bannerSyncBtn">Sync</button>`;
-        document.getElementById('bannerSyncBtn').onclick = () => runSync(true);
       } else {
-        const hint = (refs.length === 1 && state.osmCache)
-          ? ` No road line cached for <strong>${refs[0]}</strong> yet (tap <strong>All 6</strong> or check <strong>Install</strong>).`
-          : '';
         banner.innerHTML =
-          `<div>No straight-line shortcuts shown. Connect once to load <strong>exact OSM road lines</strong> &amp; GPS stop pins.${hint}</div>` +
+          `<div>Tap <strong>Sync</strong> to load exact road lines &amp; real GPS bus stop pins from OpenStreetMap.</div>` +
           `<button class="mini-btn" id="bannerSyncBtn">Sync</button>`;
         document.getElementById('bannerSyncBtn').onclick = () => runSync(true);
       }
@@ -413,17 +413,22 @@
     if (refs.length === 1) {
       const ref = refs[0], fb = window.ROUTES_FALLBACK[ref], p = getRoutePayload(ref, state.dir);
       const srcLabel = p.source === 'osm'
-        ? `OpenStreetMap exact road ways${p.relId ? ` (rel/${p.relId})` : ''}${p.hasCoords ? '' : ' · built-in stops'}`
-        : (p.source === 'osrm' ? 'OSRM road-snapped geometry' : 'Offline stop list backup (sync for live road lines)');
+        ? `OSM road ways${p.relId ? ` (rel/${p.relId})` : ''}`
+        : (p.source === 'osm_shared'
+          ? `Shared OSM road line${p.relId ? ` (rel/${p.relId})` : ''}`
+          : (p.source === 'osrm' ? 'OSRM road-snapped line via real NaPTAN stops' : 'Offline stop list backup'));
+      const stopLabel = p.stopSource === 'osm_rel'
+        ? `${p.gpsCount}/${p.stops.length} OSM relation stops`
+        : `${p.gpsCount}/${p.stops.length} stops matched to NaPTAN/OSM GPS`;
       infoBox.innerHTML =
         `<strong>${ref} · ${escHtml(fb.title)}</strong> (${state.dir === 'outbound' ? 'Outbound from B\'ham' : 'Inbound to B\'ham'})<br>` +
         `Via: ${escHtml(fb.via)}<br>` +
         `Termini: <strong>${escHtml(fb.bhamStop)}</strong> ↔ <strong>${escHtml(fb.outerTerminus)}</strong> · ${escHtml(fb.journeyTime)}<br>` +
-        `Source: <strong>${escHtml(srcLabel)}</strong> · <strong>${p.stops.length} stops</strong> (zoom in for numbered pins; tap any stop for Stand, Street View &amp; Live Times).`;
+        `Line: <strong>${escHtml(srcLabel)}</strong> · Stops: <strong>${escHtml(stopLabel)}</strong>.`;
     } else {
       infoBox.innerHTML =
         `<strong>All 6 Walsall City Routes</strong> (51, X51, 936, 937, 997, 998) — ${state.dir === 'outbound' ? 'Outbound' : 'Inbound'}.<br>` +
-        `Total loaded: <strong>${totalStops} bus stops</strong> across ${osmExact} OSM exact + ${osrmSnapped} OSRM snapped routes. Select a single route pill for every numbered stop &amp; Stand letter.`;
+        `Loaded: <strong>${gpsStops}/${totalStops} GPS bus stops</strong> across ${osmExact} OSM + ${osmShared} shared OSM + ${osrmSnapped} OSRM road lines.`;
     }
   }
 
@@ -433,6 +438,7 @@
       const p = getRoutePayload(ref, state.dir);
       if (!p.hasCoords) continue;
       p.stops.forEach((s, idx) => {
+        if (!hasLatLon(s)) return;
         const d = window.OsmSync.haversineM(lat, lon, s.lat, s.lon);
         if (!best || d < best.dist) best = { ref, stop: s, idx, dist: d };
       });
@@ -494,13 +500,13 @@
     const warnEl = document.getElementById('stopsBackupWarn');
 
     const refs = activeRouteRefs();
-    let total = 0, learned = 0, anyFallback = false, anyIncomplete = false;
+    let total = 0, learned = 0, anyMissingGps = false, anyIncomplete = false;
     const frag = document.createDocumentFragment();
     let shownCount = 0;
 
     for (const ref of refs) {
       const p = getRoutePayload(ref, state.dir);
-      if (!p.hasCoords) anyFallback = true;
+      if (p.gpsCount < p.stops.length) anyMissingGps = true;
       if (!p.complete) anyIncomplete = true;
 
       p.stops.forEach((s, idx) => {
@@ -508,6 +514,7 @@
         const k = stopKey(ref, s);
         const isL = Boolean(state.learned[k]);
         if (isL) learned++;
+        const gpsOk = hasLatLon(s);
 
         if (state.stopFilter === 'timing' && !s.timing) return;
         if (state.stopFilter === 'unlearned' && isL) return;
@@ -520,12 +527,12 @@
         row.innerHTML =
           `<div class="stop-num" style="background:${p.color};">${idx + 1}</div>` +
           `<div class="stop-body">` +
-            `<div class="stop-name">${escHtml(s.name)} ${s.stand ? `<span class="pop-badge">${escHtml(s.stand)}</span>` : ''} ${s.timing ? `<span class="pop-badge timing">Timing</span>` : ''}</div>` +
+            `<div class="stop-name">${escHtml(s.name)} ${s.stand ? `<span class="pop-badge">${escHtml(s.stand)}</span>` : ''} ${s.timing ? `<span class="pop-badge timing">Timing</span>` : ''}${!gpsOk && state.osmCache ? ` <span class="pop-badge">No GPS</span>` : ''}</div>` +
             `<div class="stop-sub">${ref} · Stop ${idx + 1}/${p.stops.length}${s.street ? ` · ${escHtml(s.street)}` : ''}${s.atco ? ` · ${escHtml(s.atco)}` : ''}</div>` +
             `${note ? `<div class="stop-note-preview">📝 ${escHtml(note)}</div>` : ''}` +
           `</div>` +
           `<div class="stop-controls">` +
-            `${p.hasCoords ? `<button class="chk-btn" data-act="map" title="Show on map">🗺</button>` : ''}` +
+            `${gpsOk ? `<button class="chk-btn" data-act="map" title="Show on map">🗺</button>` : ''}` +
             `<button class="chk-btn" data-act="note" title="Add note">✎</button>` +
             `<button class="chk-btn ${isL ? 'on' : ''}" data-act="learn" title="Mark learned">${isL ? '✓' : ''}</button>` +
           `</div>`;
@@ -554,11 +561,14 @@
     progTxt.textContent = `${learned} / ${total} stops learned (${pct}%)`;
     progFill.style.width = `${pct}%`;
 
-    if (anyFallback) {
+    if (anyMissingGps && !state.osmCache) {
       warnEl.style.display = 'block';
       warnEl.innerHTML = anyIncomplete
-        ? `Showing built-in verified stops (a few minor mid-route stops are omitted in the offline fallback for 936/997/998). Tap <strong>Sync Live OSM</strong> on the Map tab when online to pull 100% of stops &amp; exact GPS coordinates.`
+        ? `Showing built-in offline stops. Tap <strong>Sync Live OSM</strong> on the Map tab to match stops to exact NaPTAN/OSM GPS pins &amp; ATCO codes.`
         : `Showing built-in verified stop list. Tap <strong>Sync Live OSM</strong> on the Map tab to download exact road geometry, GPS coordinates &amp; ATCO codes.`;
+    } else if (anyMissingGps && state.osmCache) {
+      warnEl.style.display = 'block';
+      warnEl.innerHTML = `Some stops tagged <strong>No GPS</strong> didn't match a NaPTAN node name automatically. Tap <strong>Copy Debug</strong> on the Install tab if you want those names matched too.`;
     } else {
       warnEl.style.display = 'none';
     }
@@ -639,34 +649,30 @@
   function buildDebugText() {
     if (!state.osmCache) return 'No OSM cache yet.';
     const cs = cacheStats(state.osmCache);
+    const dbg = state.osmCache.debug || {};
     const lines = [
-      `Walsall Trainer Debug`,
+      `Walsall Trainer Debug v2`,
       `Host: ${state.osmCache.sourceHost || 'unknown'}`,
       `Synced: ${state.osmCache.syncedAt || ''}`,
-      `Lines: ${cs.dirsWithSegs}/12 | StopSets: ${cs.dirsWithStops}/12 | TotalStops: ${cs.totalStops}`
+      `StopPool: ${dbg.stopPoolCount || 0} nodes`,
+      `Lines: ${cs.dirsWithSegs}/12 (osm:${cs.osmExact} shared:${cs.osmShared} osrm:${cs.osrmSnapped}) | GPS Stops: ${cs.gpsStops}/${cs.totalStops}`
     ];
     for (const ref of window.ROUTE_ORDER) {
       for (const dir of ['outbound', 'inbound']) {
         const r = state.osmCache.routes && state.osmCache.routes[ref] && state.osmCache.routes[ref][dir];
         if (r) {
-          lines.push(`${ref} ${dir}: rel=${r.relId} segs=${(r.segments || []).length} stops=${(r.stops || []).length} src=${r.geometrySource}`);
-        } else {
-          lines.push(`${ref} ${dir}: MISSING`);
+          const g = (r.stops || []).filter(hasLatLon).length;
+          lines.push(`${ref} ${dir}: rel=${r.relId || 'none'} segs=${(r.segments || []).length} src=${r.geometrySource} gps=${g}/${(r.stops || []).length}`);
         }
       }
     }
-    const dbg = state.osmCache.debug;
-    if (dbg) {
-      if (dbg.remark) lines.push(`Remark: ${dbg.remark}`);
-      if (dbg.skipped) lines.push(`Skipped: ${JSON.stringify(dbg.skipped)}`);
-      if (dbg.attempts && dbg.attempts.length) {
-        lines.push('--- Attempts ---');
-        lines.push(...dbg.attempts);
-      }
-      if (dbg.sample && dbg.sample.length) {
-        lines.push('--- Rel Sample ---');
-        lines.push(...dbg.sample);
-      }
+    if (dbg.attempts && dbg.attempts.length) {
+      lines.push('--- Attempts ---');
+      lines.push(...dbg.attempts);
+    }
+    if (dbg.unmatched && dbg.unmatched.length) {
+      lines.push('--- Unmatched Sample ---');
+      lines.push(...dbg.unmatched);
     }
     return lines.join('\n');
   }
@@ -675,45 +681,22 @@
     const box = document.getElementById('cacheStatusBox');
     if (!box) return;
     if (!state.osmCache) {
-      box.innerHTML = `<strong>Live OSM Cache:</strong> Not synced yet (using built-in verified stop lists).<br>Tap <strong>Sync All 6 Routes Now</strong> on Wi-Fi or 4G to store exact road geometry &amp; every stop permanently on this phone.`;
+      box.innerHTML = `<strong>Live OSM Cache:</strong> Not synced yet (using built-in verified stop lists).<br>Tap <strong>Sync All 6 Routes Now</strong> on Wi-Fi or 4G to store road lines &amp; real NaPTAN/OSM bus stops permanently on this phone.`;
       return;
     }
-    let totalStops = 0, exactCount = 0, osrmCount = 0;
-    const detailLines = [];
-    for (const ref of window.ROUTE_ORDER) {
-      for (const dir of ['outbound', 'inbound']) {
-        const r = state.osmCache.routes && state.osmCache.routes[ref] && state.osmCache.routes[ref][dir];
-        if (r) {
-          const stLen = (r.stops || []).length;
-          const segLen = (r.segments || []).length;
-          totalStops += stLen;
-          if (r.geometrySource === 'osm') exactCount++;
-          else if (r.geometrySource === 'osrm') osrmCount++;
-          detailLines.push(`${ref} ${dir === 'outbound' ? 'out' : 'in'} (${segLen} segs, ${stLen} stops)`);
-        }
-      }
-    }
-    const totalDirs = exactCount + osrmCount;
-    const ready = totalDirs === 12 && totalStops > 0;
+    const cs = cacheStats(state.osmCache);
+    const ready = cs.dirsWithSegs === 12 && cs.gpsStops > 0;
     const statusHtml = ready
       ? `Ready for offline use ✓`
-      : `Partial sync (${totalDirs}/12 lines, ${totalStops} stops) — tap Sync to retry`;
-    const detailHtml = detailLines.length
-      ? `<br>Cached: <code>${escHtml(detailLines.join(' · '))}</code>`
-      : '';
-    const dbg = state.osmCache.debug;
-    const attemptHtml = dbg && dbg.attempts && dbg.attempts.length
-      ? `<br><details style="margin-top:6px;"><summary style="cursor:pointer;color:var(--info);font-weight:600;">Sync Debug Details</summary><pre style="white-space:pre-wrap;font-size:10.5px;margin:6px 0 0;color:var(--text);">${escHtml(buildDebugText())}</pre></details>`
-      : '';
+      : `Partial (${cs.dirsWithSegs}/12 lines, ${cs.gpsStops}/${cs.totalStops} GPS stops)`;
     box.innerHTML =
       `<strong>Live OSM Cache:</strong> ${statusHtml}<br>` +
-      `Directions synced: <strong>${exactCount} OSM exact</strong> · ${osrmCount} OSRM snapped (of 12)<br>` +
-      `Total GPS bus stops cached: <strong>${totalStops}</strong><br>` +
+      `Lines: <strong>${cs.osmExact} OSM</strong> · ${cs.osmShared} shared OSM · ${cs.osrmSnapped} OSRM (of 12)<br>` +
+      `Real GPS bus stops matched: <strong>${cs.gpsStops} / ${cs.totalStops}</strong><br>` +
       `Source: <code>${escHtml(state.osmCache.sourceHost || 'OpenStreetMap')}</code> · Synced: ${new Date(state.osmCache.syncedAt).toLocaleString()}` +
       (state.osmCache.osmBase ? `<br>OSM snapshot: ${escHtml(state.osmCache.osmBase)}` : '') +
-      detailHtml +
       `<div style="margin-top:8px;"><button class="mini-btn ghost" id="copyDebugBtn">Copy Debug</button></div>` +
-      attemptHtml;
+      `<details style="margin-top:6px;"><summary style="cursor:pointer;color:var(--info);font-weight:600;">Sync Debug Details</summary><pre style="white-space:pre-wrap;font-size:10.5px;margin:6px 0 0;color:var(--text);">${escHtml(buildDebugText())}</pre></details>`;
 
     const cpBtn = document.getElementById('copyDebugBtn');
     if (cpBtn) {
@@ -746,7 +729,7 @@
       ensureVisibleSelection();
       renderAll(true);
       const cs = cacheStats(data);
-      toast(`✓ Cached ${cs.dirsWithSegs}/12 lines (${cs.totalStops} stops) from ${data.sourceHost || 'OSM'}`, 4500);
+      toast(`✓ Loaded ${cs.dirsWithSegs}/12 lines & ${cs.gpsStops}/${cs.totalStops} GPS stops`, 4500);
     } catch (err) {
       console.error(err);
       state.syncStatus = 'err';
@@ -953,7 +936,7 @@
 
     const staleMs = 14 * 24 * 60 * 60 * 1000;
     const cs = cacheStats(state.osmCache);
-    const isIncomplete = !state.osmCache || cs.dirsWithSegs < 12 || cs.totalStops === 0;
+    const isIncomplete = !state.osmCache || cs.dirsWithSegs < 12 || cs.gpsStops === 0;
     const isStale = isIncomplete || (Date.now() - new Date(state.osmCache.syncedAt).getTime() > staleMs);
     if (isStale && navigator.onLine) runSync(false);
 
