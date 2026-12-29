@@ -1,5 +1,4 @@
-
-const SHELL_CACHE = 'wcrt-v5-shell-1';
+const SHELL_CACHE = 'wcrt-v5-shell-2';
 const TILE_CACHE = 'wcrt-v5-tiles-1';
 const SHELL_ASSETS = [
   './',
@@ -56,6 +55,20 @@ self.addEventListener('fetch', event => {
     return;
   }
 
+  // Network-first for app shell so GitHub updates show up right away (offline fallback to cache)
+  if (url.origin === self.location.origin) {
+    event.respondWith(
+      fetch(req).then(fresh => {
+        if (fresh && fresh.ok) {
+          caches.open(SHELL_CACHE).then(c => c.put(req, fresh.clone()));
+        }
+        return fresh;
+      }).catch(() => caches.match(req).then(hit => hit || caches.match('./index.html')))
+    );
+    return;
+  }
+
+  // Cache-first for pinned CDN assets (Leaflet)
   event.respondWith(
     caches.match(req).then(cached => {
       const fetchPromise = fetch(req).then(fresh => {
