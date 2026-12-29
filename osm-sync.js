@@ -2,13 +2,13 @@
   const DB_NAME = 'WalsallRoutesV5DB';
   const DB_STORE = 'cache';
   const CACHE_KEY = 'osm_routes_v5';
+  const CACHE_VERSION = 3;
 
   const BHAM = { lat: 52.4823, lon: -1.8926 };
   const WALSALL = { lat: 52.5854, lon: -1.9826 };
   const CANNOCK = { lat: 52.6907, lon: -2.0311 };
   const BROWNHILLS = { lat: 52.6333, lon: -1.9333 };
-  const ALDRIDGE = { lat: 52.6049, lon: -1.9149 };
-  const STREETLY = { lat: 52.5833, lon: -1.8833 };
+  const STREETLY = { lat: 52.5850, lon: -1.8900 };
 
   const OUTER_HUBS = {
     '51': WALSALL,
@@ -17,6 +17,11 @@
     '937': BROWNHILLS,
     '997': WALSALL,
     '998': STREETLY
+  };
+
+  const BEARING_VEC = {
+    N: [0, 1], NE: [0.7071, 0.7071], E: [1, 0], SE: [0.7071, -0.7071],
+    S: [0, -1], SW: [-0.7071, -0.7071], W: [-1, 0], NW: [-0.7071, 0.7071]
   };
 
   const OVERPASS_ENDPOINTS = [
@@ -42,9 +47,13 @@ way(r.r:"platform")->.wp;
   }
 
   function buildBusStopsQuery() {
-    return `[out:json][timeout:40];
-node["highway"="bus_stop"](${STOP_BBOX});
-out body;`;
+    return `[out:json][timeout:45];
+(
+  node["highway"="bus_stop"](${STOP_BBOX});
+  node["public_transport"="platform"]["bus"!="no"]["tram"!="yes"]["rail"!="yes"](${STOP_BBOX});
+  way["public_transport"="platform"]["bus"!="no"]["tram"!="yes"]["rail"!="yes"](${STOP_BBOX});
+);
+out center body;`;
   }
 
   function haversineM(lat1, lon1, lat2, lon2) {
@@ -60,23 +69,39 @@ out body;`;
   function normName(s) {
     return String(s || '')
       .toLowerCase()
+      .replace(/['’`´]/g, '')
       .replace(/\(.*?\)/g, ' ')
-      .replace(/\b(stop|stand|adj|opp|o\/s|outside|adjacent|opposite|near|after|before|nr|the|bus|station)\b/g, ' ')
-      .replace(/\brd\b/g, 'road')
-      .replace(/\bst\b/g, 'street')
-      .replace(/\bave\b/g, 'avenue')
-      .replace(/\bdr\b/g, 'drive')
-      .replace(/\bsq\b/g, 'square')
-      .replace(/\bln\b/g, 'lane')
-      .replace(/\bcl\b/g, 'close')
-      .replace(/\bcres\b/g, 'crescent')
-      .replace(/\bctr\b/g, 'centre')
-      .replace(/\bhosp\b/g, 'hospital')
-      .replace(/\bpk\b/g, 'park')
-      .replace(/\bgn\b/g, 'green')
-      .replace(/\brail\b/g, 'railway')
+      .replace(/\bo\/s\b/g, ' ')
+      .replace(/\b(stop|stand|bay|platform|adj|opp|outside|adjacent|opposite|near|after|before|beyond|nr|the|bus|station|ph|pub|inn|hotel|playing)\b/g, ' ')
+      .replace(/\bsaint\b/g, 'st')
+      .replace(/\broad\b/g, 'rd')
+      .replace(/\bstreet\b/g, 'st')
+      .replace(/\bavenue\b/g, 'ave')
+      .replace(/\bdrive\b/g, 'dr')
+      .replace(/\bsquare\b/g, 'sq')
+      .replace(/\blane\b/g, 'ln')
+      .replace(/\bclose\b/g, 'cl')
+      .replace(/\bcrescent\b/g, 'cres')
+      .replace(/\bcourt\b/g, 'ct')
+      .replace(/\bgardens\b/g, 'gdns')
+      .replace(/\bterrace\b/g, 'ter')
+      .replace(/\bcentre\b/g, 'ctr')
+      .replace(/\bcenter\b/g, 'ctr')
+      .replace(/\bhospital\b/g, 'hosp')
+      .replace(/\bpark\b/g, 'pk')
+      .replace(/\brailway\b/g, 'rail')
+      .replace(/\bschool\b/g, 'sch')
+      .replace(/\bcollege\b/g, 'coll')
+      .replace(/\bchurch\b/g, 'ch')
+      .replace(/\blibrary\b/g, 'lib')
+      .replace(/\bfields\b/g, 'field')
       .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/\s+/g, ' ')
       .trim();
+  }
+
+  function compactName(s) {
+    return String(s || '').replace(/\s+/g, '');
   }
 
   function normStand(s) {
@@ -102,7 +127,7 @@ out body;`;
   }
 
   function tokenize(s) {
-    const STOPWORDS = new Set(['road', 'street', 'lane', 'drive', 'avenue', 'close', 'way', 'crescent', 'place', 'court', 'row', 'hill', 'and', 'at', 'of', 'on', 'by', 'to', 'in']);
+    const STOPWORDS = new Set(['rd', 'st', 'ln', 'dr', 'ave', 'cl', 'way', 'cres', 'pl', 'place', 'ct', 'row', 'and', 'at', 'of', 'on', 'by', 'to', 'in']);
     const raw = normName(s).split(/\s+/).filter(Boolean);
     const sig = raw.filter(t => t.length >= 2 && !STOPWORDS.has(t));
     return sig.length ? sig : raw.filter(t => t.length >= 2);
@@ -355,23 +380,25 @@ out body;`;
     return dStart <= dEnd ? 'outbound' : 'inbound';
   }
 
-  function nearCorridor(stops, segments) {
-    let minBham = Infinity, minWalsall = Infinity;
-    const check = (lat, lon) => {
-      const db = haversineM(lat, lon, BHAM.lat, BHAM.lon);
-      const dw = haversineM(lat, lon, WALSALL.lat, WALSALL.lon);
-      if (db < minBham) minBham = db;
-      if (dw < minWalsall) minWalsall = dw;
-    };
-    for (const s of stops) check(s.lat, s.lon);
-    if (minBham === Infinity) {
-      for (const seg of segments) {
-        for (let i = 0; i < seg.length; i += Math.max(1, Math.floor(seg.length / 25))) {
-          check(seg[i][0], seg[i][1]);
-        }
+  function minDistToPoint(stops, segments, target) {
+    let minD = Infinity;
+    for (const s of (stops || [])) {
+      const d = haversineM(s.lat, s.lon, target.lat, target.lon);
+      if (d < minD) minD = d;
+    }
+    for (const seg of (segments || [])) {
+      const step = Math.max(1, Math.floor(seg.length / 30));
+      for (let i = 0; i < seg.length; i += step) {
+        const d = haversineM(seg[i][0], seg[i][1], target.lat, target.lon);
+        if (d < minD) minD = d;
+      }
+      const last = seg[seg.length - 1];
+      if (last) {
+        const d = haversineM(last[0], last[1], target.lat, target.lon);
+        if (d < minD) minD = d;
       }
     }
-    return (minBham < 4500 || minWalsall < 4500);
+    return minD;
   }
 
   function countSegPts(segments) {
@@ -390,6 +417,7 @@ out body;`;
 
     const candidates = {};
     for (const ref of window.ROUTE_ORDER) candidates[ref] = { outbound: [], inbound: [] };
+    const rejectedRels = [];
 
     for (const rel of rels) {
       const tags = rel.tags || {};
@@ -400,9 +428,16 @@ out body;`;
 
       const stops = extractOrderedStops(rel.members, nodeMap, wayPlatMap);
       const segments = extractRoadSegments(rel.members);
-      if (!nearCorridor(stops, segments)) continue;
+      const dBham = minDistToPoint(stops, segments, BHAM);
 
       for (const refRaw of matchedRefs) {
+        const hub = OUTER_HUBS[refRaw] || WALSALL;
+        const dOuter = minDistToPoint(stops, segments, hub);
+        // Reject stale or wrong-destination OSM relations (e.g. 936 ending in Brownhills instead of Walsall)
+        if (dBham > 2800 || dOuter > 3500) {
+          rejectedRels.push(`${refRaw} rel=${rel.id} REJECTED (dBham=${Math.round(dBham)}m, dHub=${Math.round(dOuter)}m)`);
+          continue;
+        }
         const dir = classifyDirection(rel, stops, segments, refRaw);
         if (!dir) continue;
         const fb = window.ROUTES_FALLBACK[refRaw] || {};
@@ -438,247 +473,480 @@ out body;`;
         }
       }
     }
-    return { routes, osmBase: (json.osm3s && json.osm3s.timestamp_osm_base) || '', sourceHost, relCount: rels.length };
+    return { routes, osmBase: (json.osm3s && json.osm3s.timestamp_osm_base) || '', sourceHost, relCount: rels.length, rejectedRels };
   }
 
-  function buildSegmentGrid(segments) {
-    const CELL = 0.003;
+  function buildDirectedSpine(segments, startAnchor, endAnchor) {
+    if (!segments || !segments.length) return null;
+    const pool = segments.filter(s => s && s.length >= 2);
+    if (!pool.length) return null;
+
+    const used = new Array(pool.length).fill(false);
+    let bestI = 0, bestRev = false, bestD = Infinity;
+    for (let i = 0; i < pool.length; i++) {
+      const s = pool[i];
+      const d0 = haversineM(s[0][0], s[0][1], startAnchor.lat, startAnchor.lon);
+      const d1 = haversineM(s[s.length - 1][0], s[s.length - 1][1], startAnchor.lat, startAnchor.lon);
+      if (d0 < bestD) { bestD = d0; bestI = i; bestRev = false; }
+      if (d1 < bestD) { bestD = d1; bestI = i; bestRev = true; }
+    }
+
+    used[bestI] = true;
+    const spine = bestRev ? pool[bestI].slice().reverse() : pool[bestI].slice();
+    let remaining = pool.length - 1;
+
+    while (remaining > 0) {
+      const head = spine[spine.length - 1];
+      let nextI = -1, nextRev = false, nextD = Infinity;
+      for (let i = 0; i < pool.length; i++) {
+        if (used[i]) continue;
+        const s = pool[i];
+        const d0 = haversineM(head[0], head[1], s[0][0], s[0][1]);
+        const d1 = haversineM(head[0], head[1], s[s.length - 1][0], s[s.length - 1][1]);
+        if (d0 < nextD) { nextD = d0; nextI = i; nextRev = false; }
+        if (d1 < nextD) { nextD = d1; nextI = i; nextRev = true; }
+      }
+      if (nextI === -1) break;
+      used[nextI] = true;
+      remaining--;
+      const chosen = nextRev ? pool[nextI].slice().reverse() : pool[nextI].slice();
+      if (nextD < 4) spine.push(...chosen.slice(1));
+      else spine.push(...chosen);
+    }
+
+    const dStartToA = haversineM(spine[0][0], spine[0][1], startAnchor.lat, startAnchor.lon);
+    const dEndToA = haversineM(spine[spine.length - 1][0], spine[spine.length - 1][1], startAnchor.lat, startAnchor.lon);
+    const dEndToB = haversineM(spine[spine.length - 1][0], spine[spine.length - 1][1], endAnchor.lat, endAnchor.lon);
+    const dStartToB = haversineM(spine[0][0], spine[0][1], endAnchor.lat, endAnchor.lon);
+    if (dEndToA + dStartToB + 400 < dStartToA + dEndToB) spine.reverse();
+
+    const edges = [];
+    let totalLen = 0;
+    for (let i = 0; i < spine.length - 1; i++) {
+      const a = spine[i], b = spine[i + 1];
+      const len = haversineM(a[0], a[1], b[0], b[1]);
+      if (len < 0.2) continue;
+      const mLat = 111320;
+      const mLon = 111320 * Math.cos(((a[0] + b[0]) * 0.5) * Math.PI / 180);
+      const dx = (b[1] - a[1]) * mLon;
+      const dy = (b[0] - a[0]) * mLat;
+      const mag = Math.hypot(dx, dy) || 1;
+      edges.push({
+        aLat: a[0], aLon: a[1], bLat: b[0], bLon: b[1],
+        cumStart: totalLen, len,
+        tx: dx / mag, ty: dy / mag
+      });
+      totalLen += len;
+    }
+    if (!edges.length) return null;
+
+    const CELL = 0.0035;
     const grid = new Map();
-    for (const seg of (segments || [])) {
-      for (let i = 0; i < seg.length - 1; i++) {
-        const a = seg[i], b = seg[i + 1];
-        const minR = Math.floor(Math.min(a[0], b[0]) / CELL) - 1;
-        const maxR = Math.floor(Math.max(a[0], b[0]) / CELL) + 1;
-        const minC = Math.floor(Math.min(a[1], b[1]) / CELL) - 1;
-        const maxC = Math.floor(Math.max(a[1], b[1]) / CELL) + 1;
-        const edge = [a[0], a[1], b[0], b[1]];
-        for (let r = minR; r <= maxR; r++) {
-          for (let c = minC; c <= maxC; c++) {
-            const k = r + '_' + c;
-            let list = grid.get(k);
-            if (!list) { list = []; grid.set(k, list); }
-            list.push(edge);
-          }
+    for (let ei = 0; ei < edges.length; ei++) {
+      const e = edges[ei];
+      const minR = Math.floor(Math.min(e.aLat, e.bLat) / CELL) - 1;
+      const maxR = Math.floor(Math.max(e.aLat, e.bLat) / CELL) + 1;
+      const minC = Math.floor(Math.min(e.aLon, e.bLon) / CELL) - 2;
+      const maxC = Math.floor(Math.max(e.aLon, e.bLon) / CELL) + 2;
+      for (let r = minR; r <= maxR; r++) {
+        for (let c = minC; c <= maxC; c++) {
+          const k = r + '_' + c;
+          let list = grid.get(k);
+          if (!list) { list = []; grid.set(k, list); }
+          list.push(ei);
         }
       }
     }
-    return { CELL, grid };
+
+    return { edges, grid, CELL, totalLen, startPt: spine[0], endPt: spine[spine.length - 1] };
   }
 
-  function pointToSegDistM(lat, lon, aLat, aLon, bLat, bLon) {
+  function projectToSpine(lat, lon, spine, maxDistM) {
+    const r = Math.floor(lat / spine.CELL);
+    const c = Math.floor(lon / spine.CELL);
+    const edgeIdxs = spine.grid.get(r + '_' + c);
+    if (!edgeIdxs) return [];
+
     const mLat = 111320;
     const mLon = 111320 * Math.cos(lat * Math.PI / 180);
-    const ax = (aLon - lon) * mLon, ay = (aLat - lat) * mLat;
-    const bx = (bLon - lon) * mLon, by = (bLat - lat) * mLat;
-    const dx = bx - ax, dy = by - ay;
-    const lenSq = dx * dx + dy * dy;
-    if (lenSq < 0.01) return Math.hypot(ax, ay);
-    const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq));
-    return Math.hypot(ax + t * dx, ay + t * dy);
-  }
+    let best1 = null;
+    const hits = [];
 
-  function distToGridM(lat, lon, segGrid) {
-    const r = Math.floor(lat / segGrid.CELL);
-    const c = Math.floor(lon / segGrid.CELL);
-    const list = segGrid.grid.get(r + '_' + c);
-    if (!list) return Infinity;
-    let best = Infinity;
-    for (const e of list) {
-      const d = pointToSegDistM(lat, lon, e[0], e[1], e[2], e[3]);
-      if (d < best) best = d;
+    for (const ei of edgeIdxs) {
+      const e = spine.edges[ei];
+      const ax = (e.aLon - lon) * mLon, ay = (e.aLat - lat) * mLat;
+      const bx = (e.bLon - lon) * mLon, by = (e.bLat - lat) * mLat;
+      const dx = bx - ax, dy = by - ay;
+      const lenSq = dx * dx + dy * dy;
+      const t = lenSq < 0.01 ? 0 : Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq));
+      const d = Math.hypot(ax + t * dx, ay + t * dy);
+      if (d <= maxDistM) {
+        const projD = e.cumStart + t * e.len;
+        const hit = { projD, dLine: d, tx: e.tx, ty: e.ty };
+        if (!best1 || d < best1.dLine) best1 = hit;
+        hits.push(hit);
+      }
     }
-    return best;
+    if (!best1) return [];
+
+    let best2 = null;
+    for (const h of hits) {
+      if (Math.abs(h.projD - best1.projD) >= 2000) {
+        if (!best2 || h.dLine < best2.dLine) best2 = h;
+      }
+    }
+    return best2 ? [best1, best2] : [best1];
   }
 
   function buildStopPool(json) {
-    const pool = [];
+    const rawPool = [];
     for (const el of (json.elements || [])) {
-      if (el.type !== 'node' || typeof el.lat !== 'number' || typeof el.lon !== 'number') continue;
       const t = el.tags || {};
-      const name = t.name || t['naptan:CommonName'] || t.description || '';
+      const lat = el.type === 'node' ? el.lat : (el.center && el.center.lat);
+      const lon = el.type === 'node' ? el.lon : (el.center && el.center.lon);
+      if (typeof lat !== 'number' || typeof lon !== 'number') continue;
+
+      const name = t.name || t['naptan:CommonName'] || t['naptan:ShortCommonName'] || t.alt_name || t.description || '';
       if (!name) continue;
+      const common = t['naptan:CommonName'] || '';
+      const shortCommon = t['naptan:ShortCommonName'] || '';
+      const landmark = t['naptan:Landmark'] || '';
+      const alt = [t.alt_name, t.old_name, t.official_name, t.loc_name, t.description].filter(Boolean).join(' ');
       const indicator = t['naptan:Indicator'] || '';
       const localRef = t.local_ref || t.ref || '';
       const street = t['naptan:Street'] || t['addr:street'] || '';
       const locality = t['naptan:LocalityName'] || t['naptan:Town'] || t['addr:suburb'] || '';
+      const bearing = String(t['naptan:Bearing'] || '').trim().toUpperCase();
       const rawStand = localRef || (indicator && !/\b(adj|opp|near|after|before|outside)\b/i.test(indicator) ? indicator : '');
-      const fullStr = `${locality} ${name} ${street}`;
-      pool.push({
-        osmId: 'n' + el.id,
-        lat: Number(el.lat.toFixed(6)),
-        lon: Number(el.lon.toFixed(6)),
+      const fullStr = `${locality} ${name} ${common} ${shortCommon} ${landmark} ${street} ${alt}`;
+
+      const normCore = normName(name);
+      const normCommon = normName(common);
+      const normStreet = normName(street);
+      const normFull = normName(fullStr);
+      rawPool.push({
+        osmId: (el.type === 'node' ? 'n' : 'w') + el.id,
+        priority: (t.highway === 'bus_stop' ? 2 : 0) + (t['naptan:AtcoCode'] ? 2 : 0) + (el.type === 'node' ? 1 : 0),
+        lat: Number(lat.toFixed(6)),
+        lon: Number(lon.toFixed(6)),
         name,
         stand: rawStand,
         normStand: normStand(rawStand),
         hint: extractHint(indicator),
+        bearingVec: BEARING_VEC[bearing] || null,
         atco: t['naptan:AtcoCode'] || '',
         street,
-        normCore: normName(name),
-        normFull: normName(fullStr),
+        normCore,
+        normCommon,
+        normStreet,
+        compactCore: compactName(normCore),
+        compactFull: compactName(normFull),
         tokens: tokenize(name),
         fullTokens: new Set(tokenize(fullStr))
       });
     }
-    return pool;
-  }
 
-  function scoreCandidate(fbStop, fbMeta, node, usedIds) {
-    let nameScore = 0;
-    const core = fbMeta.core;
-    if (node.normCore && core) {
-      if (node.normCore === core) nameScore = 40;
-      else if (core.length >= 4 && node.normCore.includes(core)) nameScore = 30;
-      else if (node.normCore.length >= 4 && core.includes(node.normCore)) nameScore = 26;
-    }
-    if (fbMeta.tokens.length) {
-      let hits = 0;
-      for (const tok of fbMeta.tokens) {
-        if (node.fullTokens.has(tok)) hits++;
+    rawPool.sort((a, b) => b.priority - a.priority);
+    const cellDeg = 0.00025;
+    const seen = new Map();
+    const pool = [];
+    for (const st of rawPool) {
+      const r = Math.floor(st.lat / cellDeg);
+      const c = Math.floor(st.lon / cellDeg);
+      let dup = null;
+      for (let dr = -1; dr <= 1 && !dup; dr++) {
+        for (let dc = -1; dc <= 1 && !dup; dc++) {
+          const bucket = seen.get((r + dr) + '_' + (c + dc));
+          if (!bucket) continue;
+          for (const ex of bucket) {
+            if (ex.normCore === st.normCore && haversineM(ex.lat, ex.lon, st.lat, st.lon) < 15) {
+              if (!ex.atco && st.atco) ex.atco = st.atco;
+              if (!ex.stand && st.stand) { ex.stand = st.stand; ex.normStand = st.normStand; }
+              if (!ex.bearingVec && st.bearingVec) ex.bearingVec = st.bearingVec;
+              if (!ex.street && st.street) ex.street = st.street;
+              dup = ex;
+              break;
+            }
+          }
+        }
       }
-      const frac = hits / fbMeta.tokens.length;
-      if (hits === 0 && nameScore === 0) return -1;
-      nameScore = Math.max(nameScore, frac * 28 + (hits >= 2 ? 6 : 0));
-      if (nameScore < 14 && !(fbMeta.standNorm && node.normStand === fbMeta.standNorm)) return -1;
-    } else if (nameScore === 0) {
-      return -1;
+      if (!dup) {
+        pool.push(st);
+        const k = r + '_' + c;
+        let bucket = seen.get(k);
+        if (!bucket) { bucket = []; seen.set(k, bucket); }
+        bucket.push(st);
+      }
     }
-
-    let score = nameScore;
-    if (fbMeta.standNorm && node.normStand) {
-      if (node.normStand === fbMeta.standNorm) score += 35;
-      else if (fbMeta.standNorm.length >= 2 && (node.normStand.includes(fbMeta.standNorm) || fbMeta.standNorm.includes(node.normStand))) score += 10;
-      else score -= 8;
-    }
-    if (fbMeta.hint && node.hint && fbMeta.hint === node.hint) score += 6;
-    if (usedIds.has(node.osmId)) score -= 24;
-    return score;
+    return pool;
   }
 
   function parseFbMeta(fbStop) {
     const raw = String(fbStop.name || '');
     const stand = fbStop.stand || extractParenStand(raw);
     const parts = raw.replace(/\(.*?\)/g, ' ').split(/[,\/]/).map(p => p.trim()).filter(Boolean);
-    const core = normName(parts.length >= 2 ? parts[parts.length - 1] : raw);
-    const tokens = tokenize(raw);
+    const coreRaw = parts.length >= 2 ? parts[parts.length - 1] : raw;
+    const core = normName(coreRaw);
+    const fullNorm = normName(raw);
+    const tokens = tokenize(coreRaw);
     return {
       raw,
-      core: core || normName(raw),
+      core: core || fullNorm,
+      compactCore: compactName(core || fullNorm),
       standNorm: normStand(stand),
       hint: extractHint(raw),
-      tokens
+      tokens: tokens.length ? tokens : tokenize(raw)
     };
   }
 
-  function matchStopsToPool(fbStops, pool, segments, ref, dir) {
-    if (!fbStops || !fbStops.length || !pool.length) return { stops: fbStops || [], matchedCount: 0, unmatchedSample: [] };
-    const startAnchor = dir === 'outbound' ? BHAM : (OUTER_HUBS[ref] || WALSALL);
-    const endAnchor = dir === 'outbound' ? (OUTER_HUBS[ref] || WALSALL) : BHAM;
-    const metas = fbStops.map(parseFbMeta);
-    const results = new Array(fbStops.length).fill(null);
-    const usedIds = new Set();
-
-    if (segments && segments.length) {
-      const segGrid = buildSegmentGrid(segments);
-      const corridor = [];
-      for (const n of pool) {
-        const dLine = distToGridM(n.lat, n.lon, segGrid);
-        if (dLine <= 135) corridor.push({ node: n, dLine });
+  function computeNameScore(fbMeta, node) {
+    let best = 0;
+    const core = fbMeta.core;
+    const cmp = fbMeta.compactCore;
+    if (core) {
+      if (node.normCore === core || (node.normCommon && node.normCommon === core)) best = 44;
+      else if (node.normStreet && node.normStreet === core) best = 38;
+      else if (core.length >= 4 && node.normCore && node.normCore.includes(core)) best = 34;
+      else if (core.length >= 4 && node.normCommon && node.normCommon.includes(core)) best = 32;
+      else if (node.normCore && node.normCore.length >= 4 && core.includes(node.normCore)) best = 27;
+      else if (cmp.length >= 6 && node.compactFull && node.compactFull.includes(cmp)) best = 32;
+      else if (node.compactCore && node.compactCore.length >= 6 && cmp.includes(node.compactCore)) best = 26;
+    }
+    if (fbMeta.tokens.length) {
+      let hits = 0;
+      for (const tok of fbMeta.tokens) {
+        if (node.fullTokens.has(tok)) hits++;
       }
-      const termStart = pool.filter(n => haversineM(n.lat, n.lon, startAnchor.lat, startAnchor.lon) <= 450)
-                            .map(node => ({ node, dLine: 0 }));
-      const termEnd = pool.filter(n => haversineM(n.lat, n.lon, endAnchor.lat, endAnchor.lon) <= 450)
-                          .map(node => ({ node, dLine: 0 }));
-
-      for (let i = 0; i < fbStops.length; i++) {
-        const isFirst = i === 0;
-        const isLast = i === fbStops.length - 1;
-        const cands = isFirst ? [...termStart, ...corridor] : (isLast ? [...termEnd, ...corridor] : corridor);
-        let best = null, bestScore = 15;
-        const prev = i > 0 ? results[i - 1] : null;
-        for (const c of cands) {
-          let sc = scoreCandidate(fbStops[i], metas[i], c.node, usedIds);
-          if (sc < 0) continue;
-          sc += Math.max(0, 6 - c.dLine / 25);
-          if (prev) {
-            const dPrev = haversineM(prev.lat, prev.lon, c.node.lat, c.node.lon);
-            if (dPrev < 1200) sc += 5;
-            else if (dPrev < 2500) sc += 2;
-            else if (dPrev > 5500) sc -= 12;
-          } else if (isFirst) {
-            const dA = haversineM(startAnchor.lat, startAnchor.lon, c.node.lat, c.node.lon);
-            if (dA < 600) sc += 8;
-          }
-          if (sc > bestScore) { bestScore = sc; best = c.node; }
-        }
-        if (best) {
-          results[i] = best;
-          usedIds.add(best.osmId);
-        }
+      if (hits > 0) {
+        const frac = hits / fbMeta.tokens.length;
+        const tokScore = frac * 30 + (hits >= 2 ? 6 : 0) + (frac === 1 ? 4 : 0);
+        best = Math.max(best, tokScore);
       }
-    } else {
-      for (let i = 0; i < fbStops.length; i++) {
-        const isFirst = i === 0;
-        const isLast = i === fbStops.length - 1;
-        if (isFirst || isLast) {
-          const anchor = isFirst ? startAnchor : endAnchor;
-          let best = null, bestScore = 12;
-          for (const n of pool) {
-            const dA = haversineM(anchor.lat, anchor.lon, n.lat, n.lon);
-            if (dA > 1400) continue;
-            let sc = scoreCandidate(fbStops[i], metas[i], n, usedIds);
-            if (sc < 0) continue;
-            sc += Math.max(0, 14 - dA / 100);
-            if (sc > bestScore) { bestScore = sc; best = n; }
-          }
-          if (best) { results[i] = best; usedIds.add(best.osmId); }
-        }
-      }
+    }
+    return best;
+  }
 
-      const p0 = results[0] || startAnchor;
-      const pN = results[fbStops.length - 1] || endAnchor;
-      const baseD = haversineM(p0.lat, p0.lon, pN.lat, pN.lon);
-      for (let i = 1; i < fbStops.length - 1; i++) {
-        if (results[i]) continue;
-        if (metas[i].tokens.length < 2 && !metas[i].standNorm) continue;
-        let best = null, bestScore = 30, secondBest = 0;
-        for (const n of pool) {
-          if (haversineM(p0.lat, p0.lon, n.lat, n.lon) + haversineM(n.lat, n.lon, pN.lat, pN.lon) > baseD * 1.45 + 2500) continue;
-          const sc = scoreCandidate(fbStops[i], metas[i], n, usedIds);
-          if (sc > bestScore) { secondBest = bestScore; bestScore = sc; best = n; }
-          else if (sc > secondBest) secondBest = sc;
-        }
-        if (best && (bestScore >= 38 || bestScore - secondBest >= 6)) {
-          results[i] = best;
-          usedIds.add(best.osmId);
-        }
-      }
+  function scoreWithContext(fbMeta, node, hit, isFirst, isLast, startAnchor, endAnchor) {
+    const nameScore = computeNameScore(fbMeta, node);
+    const standExact = Boolean(fbMeta.standNorm && node.normStand && node.normStand === fbMeta.standNorm);
+    if (nameScore < 16 && !(standExact && nameScore >= 8)) return -1;
 
-      for (let i = 0; i < fbStops.length; i++) {
-        if (results[i]) continue;
-        let prev = p0, prevIdx = 0;
-        for (let j = i - 1; j >= 0; j--) { if (results[j]) { prev = results[j]; prevIdx = j; break; } }
-        let next = pN, nextIdx = fbStops.length - 1;
-        for (let j = i + 1; j < fbStops.length; j++) { if (results[j]) { next = results[j]; nextIdx = j; break; } }
+    let sc = nameScore;
+    if (fbMeta.standNorm && node.normStand) {
+      if (standExact) sc += 32;
+      else if (fbMeta.standNorm.length >= 2 && (node.normStand.includes(fbMeta.standNorm) || fbMeta.standNorm.includes(node.normStand))) sc += 10;
+      else sc -= 6;
+    }
+    if (fbMeta.hint && node.hint && fbMeta.hint === node.hint) sc += 5;
 
-        const spanD = haversineM(prev.lat, prev.lon, next.lat, next.lon);
-        const frac = (nextIdx > prevIdx) ? (i - prevIdx) / (nextIdx - prevIdx) : 0.5;
-        const estLat = prev.lat + (next.lat - prev.lat) * frac;
-        const estLon = prev.lon + (next.lon - prev.lon) * frac;
-        const maxEll = spanD * 1.45 + 1600;
-
-        let best = null, bestScore = 15;
-        for (const n of pool) {
-          if (haversineM(prev.lat, prev.lon, n.lat, n.lon) + haversineM(n.lat, n.lon, next.lat, next.lon) > maxEll) continue;
-          let sc = scoreCandidate(fbStops[i], metas[i], n, usedIds);
-          if (sc < 0) continue;
-          const dEst = haversineM(estLat, estLon, n.lat, n.lon);
-          sc += Math.max(0, 8 - dEst / 250);
-          if (sc > bestScore) { bestScore = sc; best = n; }
-        }
-        if (best) { results[i] = best; usedIds.add(best.osmId); }
+    if (hit) {
+      sc += Math.max(0, 6 - hit.dLine / 50);
+      if (node.bearingVec) {
+        const dot = node.bearingVec[0] * hit.tx + node.bearingVec[1] * hit.ty;
+        if (dot > 0.35) sc += 5;
+        else if (dot < -0.35) sc -= 4;
       }
     }
 
+    if (isFirst) {
+      const dA = haversineM(startAnchor.lat, startAnchor.lon, node.lat, node.lon);
+      if (dA < 600) sc += 10;
+      else if (dA < 1400) sc += 5;
+      else if (dA > 3500) sc -= 12;
+    } else if (isLast) {
+      const dB = haversineM(endAnchor.lat, endAnchor.lon, node.lat, node.lon);
+      if (dB < 600) sc += 10;
+      else if (dB < 1400) sc += 5;
+      else if (dB > 3500) sc -= 12;
+    }
+    return sc;
+  }
+
+  function alignStopsToSpine(fbStops, pool, spine, maxDistM, startAnchor, endAnchor) {
+    const N = fbStops.length;
+    if (!N || !pool.length || !spine) {
+      return { results: new Array(N).fill(null), matchedCount: 0, orderViolations: 0 };
+    }
+    const metas = fbStops.map(parseFbMeta);
+
+    const projCache = [];
+    for (const n of pool) {
+      const hits = projectToSpine(n.lat, n.lon, spine, maxDistM);
+      if (hits.length) {
+        for (const h of hits) projCache.push({ node: n, hit: h });
+      }
+    }
+    const termStartNodes = pool.filter(n => haversineM(n.lat, n.lon, startAnchor.lat, startAnchor.lon) <= 750);
+    const termEndNodes = pool.filter(n => haversineM(n.lat, n.lon, endAnchor.lat, endAnchor.lon) <= 750);
+
+    const avgSpacing = Math.max(200, Math.min(3200, spine.totalLen / Math.max(N - 1, 1)));
+    const K_MAX = 14;
+
+    const states = new Array(N);
+    for (let i = 0; i < N; i++) {
+      const isFirst = i === 0;
+      const isLast = i === N - 1;
+      const list = [];
+      const seenKey = new Set();
+
+      const evalList = (isFirst ? termStartNodes : (isLast ? termEndNodes : null));
+      if (evalList) {
+        for (const n of evalList) {
+          const fakeHit = { projD: isFirst ? 0 : spine.totalLen, dLine: 0, tx: 0, ty: 0 };
+          const sc = scoreWithContext(metas[i], n, fakeHit, isFirst, isLast, startAnchor, endAnchor);
+          if (sc >= 18) {
+            const k = n.osmId + '_t';
+            if (!seenKey.has(k)) { seenKey.add(k); list.push({ node: n, projD: fakeHit.projD, baseScore: sc }); }
+          }
+        }
+      }
+
+      for (const pc of projCache) {
+        const sc = scoreWithContext(metas[i], pc.node, pc.hit, isFirst, isLast, startAnchor, endAnchor);
+        if (sc >= 18) {
+          const k = pc.node.osmId + '_' + Math.round(pc.hit.projD / 500);
+          if (!seenKey.has(k)) { seenKey.add(k); list.push({ node: pc.node, projD: pc.hit.projD, baseScore: sc }); }
+        }
+      }
+
+      list.sort((a, b) => b.baseScore - a.baseScore);
+      states[i] = list.slice(0, K_MAX);
+    }
+
+    const dp = new Array(N);
+    let bestGlobal = { score: -Infinity, i: -1, k: -1 };
+
+    for (let i = 0; i < N; i++) {
+      const cands = states[i];
+      dp[i] = new Array(cands.length);
+      for (let k = 0; k < cands.length; k++) {
+        const cur = cands[k];
+        let bestScore = cur.baseScore;
+        let prevI = -1, prevK = -1;
+
+        for (let j = i - 1; j >= 0; j--) {
+          const pCands = states[j];
+          const stepGap = i - j;
+          for (let m = 0; m < pCands.length; m++) {
+            const prev = pCands[m];
+            if (prev.node.osmId === cur.node.osmId && stepGap < 12) continue;
+            const deltaD = cur.projD - prev.projD;
+            if (deltaD < -220) continue;
+
+            let trans = 0;
+            if (deltaD < -40) trans -= 14;
+            const expected = stepGap * avgSpacing;
+            if (deltaD > Math.max(2600, expected * 3.8)) {
+              trans -= Math.min(20, (deltaD - Math.max(2600, expected * 3.8)) / 450);
+            } else if (stepGap === 1 && deltaD >= 40 && deltaD <= expected * 2.2) {
+              trans += 4;
+            }
+            const candTotal = dp[j][m].score + trans + cur.baseScore;
+            if (candTotal > bestScore) {
+              bestScore = candTotal;
+              prevI = j;
+              prevK = m;
+            }
+          }
+        }
+        dp[i][k] = { score: bestScore, prevI, prevK };
+        if (bestScore > bestGlobal.score) bestGlobal = { score: bestScore, i, k };
+      }
+    }
+
+    const results = new Array(N).fill(null);
+    const chosenProj = new Array(N).fill(-1);
+    const usedIds = new Map();
+    let ci = bestGlobal.i, ck = bestGlobal.k;
+    while (ci !== -1 && ck !== -1) {
+      const st = states[ci][ck];
+      const existing = usedIds.get(st.node.osmId);
+      if (!existing || Math.abs(existing.idx - ci) >= 12) {
+        results[ci] = st.node;
+        chosenProj[ci] = st.projD;
+        usedIds.set(st.node.osmId, { idx: ci, score: st.baseScore });
+      }
+      const back = dp[ci][ck];
+      ci = back.prevI;
+      ck = back.prevK;
+    }
+
+    let matchedCount = 0, orderViolations = 0, lastP = -1;
+    for (let i = 0; i < N; i++) {
+      if (results[i]) {
+        matchedCount++;
+        if (lastP >= 0 && chosenProj[i] < lastP - 220) orderViolations++;
+        lastP = chosenProj[i];
+      }
+    }
+    return { results, matchedCount, orderViolations };
+  }
+
+  function buildAnchorSpine(fbStops, pool, startAnchor, endAnchor) {
+    const N = fbStops.length;
+    const minLat = Math.min(startAnchor.lat, endAnchor.lat) - 0.04;
+    const maxLat = Math.max(startAnchor.lat, endAnchor.lat) + 0.04;
+    const minLon = Math.min(startAnchor.lon, endAnchor.lon) - 0.06;
+    const maxLon = Math.max(startAnchor.lon, endAnchor.lon) + 0.06;
+    const boxPool = pool.filter(n => n.lat >= minLat && n.lat <= maxLat && n.lon >= minLon && n.lon <= maxLon);
+    const metas = fbStops.map(parseFbMeta);
+
+    const anchors = [];
+    let startNode = null, startBest = 14;
+    for (const n of boxPool) {
+      const d = haversineM(n.lat, n.lon, startAnchor.lat, startAnchor.lon);
+      if (d > 2500) continue;
+      let sc = computeNameScore(metas[0], n);
+      if (sc < 14) continue;
+      if (metas[0].standNorm && n.normStand === metas[0].standNorm) sc += 25;
+      sc += Math.max(0, 12 - d / 200);
+      if (sc > startBest) { startBest = sc; startNode = n; }
+    }
+    anchors.push({ idx: 0, pt: startNode || startAnchor });
+
+    for (let i = 1; i < N - 1; i++) {
+      if (metas[i].tokens.length < 2 && metas[i].compactCore.length < 8 && !metas[i].standNorm) continue;
+      let best = null, bestSc = 32, secondSc = 0;
+      for (const n of boxPool) {
+        let sc = computeNameScore(metas[i], n);
+        if (sc < 28) continue;
+        if (metas[i].standNorm && n.normStand === metas[i].standNorm) sc += 25;
+        if (sc > bestSc) { secondSc = bestSc; bestSc = sc; best = n; }
+        else if (sc > secondSc) secondSc = sc;
+      }
+      if (best && (bestSc - secondSc >= 8 || bestSc >= 55)) {
+        anchors.push({ idx: i, pt: best });
+      }
+    }
+
+    let endNode = null, endBest = 14;
+    for (const n of boxPool) {
+      const d = haversineM(n.lat, n.lon, endAnchor.lat, endAnchor.lon);
+      if (d > 3000) continue;
+      let sc = computeNameScore(metas[N - 1], n);
+      if (sc < 14) continue;
+      if (metas[N - 1].standNorm && n.normStand === metas[N - 1].standNorm) sc += 25;
+      sc += Math.max(0, 12 - d / 220);
+      if (sc > endBest) { endBest = sc; endNode = n; }
+    }
+    anchors.push({ idx: N - 1, pt: endNode || endAnchor });
+
+    const cleaned = [anchors[0]];
+    for (let k = 1; k < anchors.length - 1; k++) {
+      const prev = cleaned[cleaned.length - 1].pt;
+      const cur = anchors[k].pt;
+      const next = anchors[k + 1].pt;
+      const direct = haversineM(prev.lat, prev.lon, next.lat, next.lon);
+      const via = haversineM(prev.lat, prev.lon, cur.lat, cur.lon) + haversineM(cur.lat, cur.lon, next.lat, next.lon);
+      if (via <= direct * 1.65 + 3200) cleaned.push(anchors[k]);
+    }
+    cleaned.push(anchors[anchors.length - 1]);
+
+    const pts = cleaned.map(a => [a.pt.lat, a.pt.lon]);
+    return { spine: buildDirectedSpine([pts], startAnchor, endAnchor), anchorCount: cleaned.length, boxPool };
+  }
+
+  function mergeResultsToStops(fbStops, results) {
     let matchedCount = 0;
     const unmatchedSample = [];
     const merged = fbStops.map((fb, i) => {
@@ -697,7 +965,7 @@ out body;`;
           osmId: m.osmId
         };
       }
-      if (unmatchedSample.length < 5) unmatchedSample.push(fb.name);
+      if (unmatchedSample.length < 6) unmatchedSample.push(fb.name);
       return {
         name: fb.name,
         stand: fb.stand || '',
@@ -710,19 +978,19 @@ out body;`;
         osmId: ''
       };
     });
-
     return { stops: merged, matchedCount, unmatchedSample };
   }
 
   async function snapWithOSRM(stops) {
     const gps = (stops || []).filter(s => typeof s.lat === 'number' && typeof s.lon === 'number');
     if (gps.length < 2) return [];
-    const maxPts = 85;
+    const maxPts = 80;
     const sampled = [];
     if (gps.length <= maxPts) sampled.push(...gps);
     else {
       const step = (gps.length - 1) / (maxPts - 1);
       for (let i = 0; i < maxPts; i++) sampled.push(gps[Math.round(i * step)]);
+      sampled[sampled.length - 1] = gps[gps.length - 1];
     }
     const coordStr = sampled.map(s => `${s.lon.toFixed(6)},${s.lat.toFixed(6)}`).join(';');
     const url = `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson`;
@@ -759,17 +1027,18 @@ out body;`;
     }
     const parsed = parseOverpassRelations(relJson, Array.from(hostsUsed).join(', '));
     const routes = parsed.routes;
+    const rejectedRels = parsed.rejectedRels || [];
 
     if (onStatus) onStatus('Waiting 2s before fetching NaPTAN bus stops…');
     await sleep(2000);
 
-    if (onStatus) onStatus('Downloading real GPS bus stops…');
+    if (onStatus) onStatus('Downloading real GPS bus stops & platforms…');
     let stopPool = [];
     try {
       const res = await fetchFirstGoodMirror(buildBusStopsQuery(), 'bus_stops', 45000, attempts);
       hostsUsed.add(res.host);
       stopPool = buildStopPool(res.json);
-      attempts.push(`stopPool usable named nodes: ${stopPool.length}`);
+      attempts.push(`stopPool deduped named stops/platforms: ${stopPool.length}`);
     } catch (err) {
       attempts.push(`bus_stops FAILED: ${err.message}`);
     }
@@ -793,8 +1062,10 @@ out body;`;
     }
 
     const unmatchedReport = [];
+    const orderStats = [];
     for (const ref of window.ROUTE_ORDER) {
       const fb = window.ROUTES_FALLBACK[ref] || {};
+      const hub = OUTER_HUBS[ref] || WALSALL;
       for (const dir of ['outbound', 'inbound']) {
         if (!routes[ref][dir]) {
           routes[ref][dir] = {
@@ -805,37 +1076,91 @@ out body;`;
         const entry = routes[ref][dir];
         if (entry.stopSource === 'osm_rel' && entry.stops.length >= 4) continue;
         const fbStops = fb[dir] || [];
-        if (stopPool.length && fbStops.length) {
-          const m = matchStopsToPool(fbStops, stopPool, entry.segments, ref, dir);
+        if (!stopPool.length || !fbStops.length) continue;
+
+        const startAnchor = dir === 'outbound' ? BHAM : hub;
+        const endAnchor = dir === 'outbound' ? hub : BHAM;
+
+        if (entry.segments && entry.segments.length) {
+          const spine = buildDirectedSpine(entry.segments, startAnchor, endAnchor);
+          const aligned = alignStopsToSpine(fbStops, stopPool, spine, 260, startAnchor, endAnchor);
+          const m = mergeResultsToStops(fbStops, aligned.results);
           entry.stops = m.stops;
           entry.stopSource = m.matchedCount > 0 ? 'osm_stop_match' : 'none';
+          orderStats.push(`${ref}/${dir[0]}: ${m.matchedCount}/${fbStops.length} (rev=${aligned.orderViolations})`);
           if (m.unmatchedSample.length) {
             unmatchedReport.push(`${ref} ${dir[0]} (${m.matchedCount}/${fbStops.length}): ${m.unmatchedSample.join(' | ')}`);
           }
+        } else {
+          const rough = buildAnchorSpine(fbStops, stopPool, startAnchor, endAnchor);
+          const aligned = alignStopsToSpine(fbStops, rough.boxPool, rough.spine, 950, startAnchor, endAnchor);
+          const m = mergeResultsToStops(fbStops, aligned.results);
+          entry.stops = m.stops;
+          entry.stopSource = m.matchedCount > 0 ? 'osm_stop_match' : 'none';
+          orderStats.push(`${ref}/${dir[0]} pass1: ${m.matchedCount}/${fbStops.length} (anchors=${rough.anchorCount})`);
         }
       }
     }
 
     let osrmCalls = 0;
     for (const ref of window.ROUTE_ORDER) {
+      const fb = window.ROUTES_FALLBACK[ref] || {};
+      const hub = OUTER_HUBS[ref] || WALSALL;
       for (const dir of ['outbound', 'inbound']) {
         const r = routes[ref][dir];
         const gpsCount = (r.stops || []).filter(s => typeof s.lat === 'number' && typeof s.lon === 'number').length;
         if (r.geometrySource !== 'osm' && r.geometrySource !== 'osm_shared' && gpsCount >= 2) {
-          if (osrmCalls > 0) await sleep(800);
+          if (osrmCalls > 0) await sleep(850);
           osrmCalls++;
           if (onStatus) onStatus(`Snapping ${ref} (${dir}) to roads via OSRM…`);
           const snapped = await snapWithOSRM(r.stops);
           if (snapped.length) {
             r.segments = snapped;
             r.geometrySource = 'osrm';
-            attempts.push(`OSRM ${ref} ${dir}: OK (${snapped[0].length} pts from ${gpsCount} stops)`);
+            attempts.push(`OSRM ${ref} ${dir} pass1: OK (${snapped[0].length} pts from ${gpsCount} stops)`);
+
+            const fbStops = fb[dir] || [];
+            const startAnchor = dir === 'outbound' ? BHAM : hub;
+            const endAnchor = dir === 'outbound' ? hub : BHAM;
+            const spine = buildDirectedSpine(snapped, startAnchor, endAnchor);
+            const aligned2 = alignStopsToSpine(fbStops, stopPool, spine, 300, startAnchor, endAnchor);
+            const m2 = mergeResultsToStops(fbStops, aligned2.results);
+            if (m2.matchedCount >= gpsCount) {
+              r.stops = m2.stops;
+              r.stopSource = 'osm_stop_match';
+              orderStats.push(`${ref}/${dir[0]} pass2(osrm): ${m2.matchedCount}/${fbStops.length} (rev=${aligned2.orderViolations})`);
+              if (m2.matchedCount >= gpsCount + 2) {
+                await sleep(850);
+                osrmCalls++;
+                if (onStatus) onStatus(`Refining ${ref} (${dir}) line with ${m2.matchedCount} stops…`);
+                const snapped2 = await snapWithOSRM(r.stops);
+                if (snapped2.length) {
+                  r.segments = snapped2;
+                  attempts.push(`OSRM ${ref} ${dir} pass2: OK (${snapped2[0].length} pts from ${m2.matchedCount} stops)`);
+                }
+              }
+              if (m2.unmatchedSample.length) {
+                unmatchedReport.push(`${ref} ${dir[0]} (${m2.matchedCount}/${fbStops.length}): ${m2.unmatchedSample.join(' | ')}`);
+              }
+            } else {
+              const prevUnmatched = (r.stops || []).filter(s => !s.matched).slice(0, 6).map(s => s.name);
+              if (prevUnmatched.length) {
+                unmatchedReport.push(`${ref} ${dir[0]} (${gpsCount}/${fbStops.length}): ${prevUnmatched.join(' | ')}`);
+              }
+            }
           } else {
             attempts.push(`OSRM ${ref} ${dir}: FAILED`);
           }
         }
       }
     }
+
+    const bhamSample = stopPool
+      .filter(n => haversineM(n.lat, n.lon, BHAM.lat, BHAM.lon) <= 320)
+      .slice(0, 12).map(n => n.name + (n.stand ? `(${n.stand})` : ''));
+    const walsallSample = stopPool
+      .filter(n => haversineM(n.lat, n.lon, WALSALL.lat, WALSALL.lon) <= 320)
+      .slice(0, 10).map(n => n.name + (n.stand ? `(${n.stand})` : ''));
 
     const totalGps = window.ROUTE_ORDER.reduce((sum, ref) =>
       sum + ['outbound', 'inbound'].reduce((s2, d) =>
@@ -849,6 +1174,7 @@ out body;`;
     }
 
     const result = {
+      cacheVersion: CACHE_VERSION,
       syncedAt: new Date().toISOString(),
       osmBase,
       sourceHost: Array.from(hostsUsed).join(', ') || 'overpass',
@@ -856,7 +1182,11 @@ out body;`;
       debug: {
         stopPoolCount: stopPool.length,
         attempts,
-        unmatched: unmatchedReport
+        rejectedRels,
+        orderStats,
+        unmatched: unmatchedReport,
+        bhamSample,
+        walsallSample
       }
     };
     const saved = await idbSet(CACHE_KEY, result);
@@ -864,44 +1194,12 @@ out body;`;
     return result;
   }
 
-  function sliceX51AtWalsall(stops, segments, dir) {
-    const gpsStops = (stops || []).filter(s => typeof s.lat === 'number' && typeof s.lon === 'number');
-    if (!gpsStops.length) {
-      const maxLat = WALSALL.lat + 0.004;
-      const subSegs = [];
-      for (const seg of (segments || [])) {
-        const kept = [];
-        for (const pt of seg) {
-          if (pt[0] <= maxLat) kept.push(pt);
-          else if (kept.length >= 2) { subSegs.push(kept.slice()); kept.length = 0; }
-        }
-        if (kept.length >= 2) subSegs.push(kept);
-      }
-      return { stops: stops || [], segments: subSegs.length ? subSegs : (segments || []) };
-    }
-    let wIdx = -1, bestD = Infinity;
-    (stops || []).forEach((s, i) => {
-      if (typeof s.lat !== 'number' || typeof s.lon !== 'number') return;
-      const d = haversineM(s.lat, s.lon, WALSALL.lat, WALSALL.lon);
-      if (d < bestD && (d < 500 || /walsall bus station/i.test(s.name))) { bestD = d; wIdx = i; }
-    });
-    if (wIdx === -1) return { stops, segments };
-    const subStops = dir === 'outbound' ? stops.slice(0, wIdx + 1) : stops.slice(wIdx);
-    const maxLat = stops[wIdx].lat + 0.004;
-    const subSegs = [];
-    for (const seg of (segments || [])) {
-      const kept = [];
-      for (const pt of seg) {
-        if (pt[0] <= maxLat) kept.push(pt);
-        else if (kept.length >= 2) { subSegs.push(kept.slice()); kept.length = 0; }
-      }
-      if (kept.length >= 2) subSegs.push(kept);
-    }
-    return { stops: subStops, segments: subSegs.length ? subSegs : segments };
+  function sliceX51AtWalsall(stops, segments) {
+    return { stops: stops || [], segments: segments || [] };
   }
 
   window.OsmSync = {
-    BHAM, WALSALL, CANNOCK, haversineM, normName,
+    BHAM, WALSALL, CANNOCK, CACHE_VERSION, haversineM, normName,
     loadCache: () => idbGet(CACHE_KEY),
     saveCache: (data) => idbSet(CACHE_KEY, data),
     clearCache: idbClear,
