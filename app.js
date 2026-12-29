@@ -61,6 +61,20 @@
     return k;
   }
 
+  function cacheStats(cache) {
+    let dirsWithSegs = 0, dirsWithStops = 0, totalStops = 0;
+    if (!cache || !cache.routes) return { dirsWithSegs, dirsWithStops, totalStops };
+    for (const ref of window.ROUTE_ORDER) {
+      for (const dir of ['outbound', 'inbound']) {
+        const r = cache.routes[ref] && cache.routes[ref][dir];
+        if (!r) continue;
+        if (r.segments && r.segments.length) dirsWithSegs++;
+        if (r.stops && r.stops.length) { dirsWithStops++; totalStops += r.stops.length; }
+      }
+    }
+    return { dirsWithSegs, dirsWithStops, totalStops };
+  }
+
   function getRoutePayload(ref, dir) {
     const fb = window.ROUTES_FALLBACK[ref];
     const cached = state.osmCache && state.osmCache.routes && state.osmCache.routes[ref] && state.osmCache.routes[ref][dir];
@@ -69,9 +83,9 @@
     if (hasLiveStops || hasLiveSegs) {
       let stops = hasLiveStops ? cached.stops : (fb[dir] || []).map(s => ({ ...s }));
       let segments = hasLiveSegs ? cached.segments : [];
-      if (hasLiveStops && ref === 'X51' && state.x51Mode === 'walsall') {
-        const sliced = window.OsmSync.sliceX51AtWalsall(stops, segments, dir);
-        stops = sliced.stops;
+      if (ref === 'X51' && state.x51Mode === 'walsall') {
+        const sliced = window.OsmSync.sliceX51AtWalsall(hasLiveStops ? stops : [], segments, dir);
+        if (hasLiveStops) stops = sliced.stops;
         segments = sliced.segments;
       }
       return {
@@ -88,6 +102,16 @@
       segments: [], source: 'fallback', relId: null,
       hasCoords: false, complete: Boolean(fb[dir + 'Complete'])
     };
+  }
+
+  function ensureVisibleSelection() {
+    if (!state.osmCache || state.selectedRoute === 'ALL') return;
+    const cur = getRoutePayload(state.selectedRoute, state.dir);
+    if ((cur.segments && cur.segments.length) || cur.hasCoords) return;
+    const cs = cacheStats(state.osmCache);
+    if (cs.dirsWithSegs > 0 || cs.dirsWithStops > 0) {
+      state.selectedRoute = 'ALL';
+    }
   }
 
   function activeRouteRefs() {
@@ -267,7 +291,6 @@
           });
         }
 
-        // Build DOM popup safely (zero inline quote/apostrophe bugs!)
         marker.bindPopup(() => {
           const curLearned = Boolean(state.learned[key]);
           const noteTxt = state.stopNotes[key] || '';
@@ -313,12 +336,13 @@
     if (x51Row) x51Row.classList.toggle('show', state.selectedRoute === 'X51');
 
     const refs = activeRouteRefs();
-    let totalStops = 0, learnedStops = 0, osmExact = 0, osrmSnapped = 0;
+    let totalStops = 0, learnedStops = 0, osmExact = 0, osrmSnapped = 0, anyCoords = 0;
     for (const ref of refs) {
       const p = getRoutePayload(ref, state.dir);
       totalStops += p.stops.length;
       if (p.source === 'osm') osmExact++;
       if (p.source === 'osrm') osrmSnapped++;
+      if (p.hasCoords) anyCoords++;
       for (const s of p.stops) if (state.learned[stopKey(ref, s)]) learnedStops++;
     }
     const pct = totalStops ? Math.round((learnedStops / totalStops) * 100) : 0;
@@ -330,13 +354,16 @@
       syncText.textContent = state.syncMessage || 'Syncing OSM…';
     } else if (osmExact === refs.length && refs.length > 0) {
       syncPill.classList.add('live');
-      syncText.textContent = `OSM Exact Roads · ${totalStops} stops`;
+      syncText.textContent = anyCoords ? `OSM Exact Roads · ${totalStops} stops` : `OSM Roads (0 GPS stops)`;
     } else if (osmExact + osrmSnapped === refs.length && refs.length > 0) {
       syncPill.classList.add('live');
       syncText.textContent = `Road-Snapped · ${totalStops} stops`;
     } else if (osmExact + osrmSnapped > 0) {
       syncPill.classList.add('live');
-      syncText.textContent = `${osmExact + osrmSnapped}/${refs.length} roads loaded · ${totalStops} stops`;
+      syncText.textContent = `${osmExact + osrmSnapped}/${refs.length} roads · ${anyCoords} GPS stop sets`;
+    } else if (anyCoords > 0) {
+      syncPill.classList.add('live');
+      syncText.textContent = `${anyCoords}/${refs.length} GPS stops (no lines)`;
     } else if (state.syncStatus === 'err') {
       syncPill.classList.add('err');
       syncText.textContent = 'Sync failed · Tap to retry';
@@ -365,9 +392,14 @@
           `<div>⚠️ <strong>${escHtml(state.syncMessage || 'Sync failed')}</strong></div>` +
           `<button class="mini-btn" id="bannerSyncBtn">Retry</button>`;
         document.getElementById('bannerSyncBtn').onclick = () => runSync(true);
+      } else if (anyCoords > 0) {
+        banner.innerHTML =
+          `<div>GPS stop pins loaded, but road lines are missing for this view. Tap Sync to retry.</div>` +
+          `<button class="mini-btn" id="bannerSyncBtn">Sync</button>`;
+        document.getElementById('bannerSyncBtn').onclick = () => runSync(true);
       } else {
         const hint = (refs.length === 1 && state.osmCache)
-          ? ` No road line cached for <strong>${refs[0]}</strong> yet (tap <strong>All 6</strong> or check the <strong>Install</strong> tab).`
+          ? ` No road line cached for <strong>${refs[0]}</strong> yet (tap <strong>All 6</strong> or check <strong>Install</strong>).`
           : '';
         banner.innerHTML =
           `<div>No straight-line shortcuts shown. Connect once to load <strong>exact OSM road lines</strong> &amp; GPS stop pins.${hint}</div>` +
@@ -604,6 +636,41 @@
     if (hz) hz.textContent = `${state.hazards.length} GPS hazard pins saved`;
   }
 
+  function buildDebugText() {
+    if (!state.osmCache) return 'No OSM cache yet.';
+    const cs = cacheStats(state.osmCache);
+    const lines = [
+      `Walsall Trainer Debug`,
+      `Host: ${state.osmCache.sourceHost || 'unknown'}`,
+      `Synced: ${state.osmCache.syncedAt || ''}`,
+      `Lines: ${cs.dirsWithSegs}/12 | StopSets: ${cs.dirsWithStops}/12 | TotalStops: ${cs.totalStops}`
+    ];
+    for (const ref of window.ROUTE_ORDER) {
+      for (const dir of ['outbound', 'inbound']) {
+        const r = state.osmCache.routes && state.osmCache.routes[ref] && state.osmCache.routes[ref][dir];
+        if (r) {
+          lines.push(`${ref} ${dir}: rel=${r.relId} segs=${(r.segments || []).length} stops=${(r.stops || []).length} src=${r.geometrySource}`);
+        } else {
+          lines.push(`${ref} ${dir}: MISSING`);
+        }
+      }
+    }
+    const dbg = state.osmCache.debug;
+    if (dbg) {
+      if (dbg.remark) lines.push(`Remark: ${dbg.remark}`);
+      if (dbg.skipped) lines.push(`Skipped: ${JSON.stringify(dbg.skipped)}`);
+      if (dbg.attempts && dbg.attempts.length) {
+        lines.push('--- Attempts ---');
+        lines.push(...dbg.attempts);
+      }
+      if (dbg.sample && dbg.sample.length) {
+        lines.push('--- Rel Sample ---');
+        lines.push(...dbg.sample);
+      }
+    }
+    return lines.join('\n');
+  }
+
   function renderCacheStatus() {
     const box = document.getElementById('cacheStatusBox');
     if (!box) return;
@@ -626,16 +693,41 @@
         }
       }
     }
+    const totalDirs = exactCount + osrmCount;
+    const ready = totalDirs === 12 && totalStops > 0;
+    const statusHtml = ready
+      ? `Ready for offline use ✓`
+      : `Partial sync (${totalDirs}/12 lines, ${totalStops} stops) — tap Sync to retry`;
     const detailHtml = detailLines.length
       ? `<br>Cached: <code>${escHtml(detailLines.join(' · '))}</code>`
       : '';
+    const dbg = state.osmCache.debug;
+    const attemptHtml = dbg && dbg.attempts && dbg.attempts.length
+      ? `<br><details style="margin-top:6px;"><summary style="cursor:pointer;color:var(--info);font-weight:600;">Sync Debug Details</summary><pre style="white-space:pre-wrap;font-size:10.5px;margin:6px 0 0;color:var(--text);">${escHtml(buildDebugText())}</pre></details>`
+      : '';
     box.innerHTML =
-      `<strong>Live OSM Cache:</strong> Ready for offline use ✓<br>` +
+      `<strong>Live OSM Cache:</strong> ${statusHtml}<br>` +
       `Directions synced: <strong>${exactCount} OSM exact</strong> · ${osrmCount} OSRM snapped (of 12)<br>` +
       `Total GPS bus stops cached: <strong>${totalStops}</strong><br>` +
       `Source: <code>${escHtml(state.osmCache.sourceHost || 'OpenStreetMap')}</code> · Synced: ${new Date(state.osmCache.syncedAt).toLocaleString()}` +
       (state.osmCache.osmBase ? `<br>OSM snapshot: ${escHtml(state.osmCache.osmBase)}` : '') +
-      detailHtml;
+      detailHtml +
+      `<div style="margin-top:8px;"><button class="mini-btn ghost" id="copyDebugBtn">Copy Debug</button></div>` +
+      attemptHtml;
+
+    const cpBtn = document.getElementById('copyDebugBtn');
+    if (cpBtn) {
+      cpBtn.addEventListener('click', () => {
+        const txt = buildDebugText();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt)
+            .then(() => toast('Debug info copied!'))
+            .catch(() => prompt('Copy this debug info:', txt));
+        } else {
+          prompt('Copy this debug info:', txt);
+        }
+      });
+    }
   }
 
   async function runSync(manual = false) {
@@ -651,16 +743,10 @@
       state.osmCache = data;
       state.syncStatus = 'live';
       state.syncMessage = '';
+      ensureVisibleSelection();
       renderAll(true);
-      let okDirs = 0, okStops = 0;
-      for (const ref of window.ROUTE_ORDER) {
-        for (const dir of ['outbound', 'inbound']) {
-          const r = data.routes && data.routes[ref] && data.routes[ref][dir];
-          if (r && r.segments && r.segments.length) okDirs++;
-          if (r && r.stops) okStops += r.stops.length;
-        }
-      }
-      toast(`✓ Cached ${okDirs}/12 directions (${okStops} stops) from ${data.sourceHost || 'OSM'}`, 4200);
+      const cs = cacheStats(data);
+      toast(`✓ Cached ${cs.dirsWithSegs}/12 lines (${cs.totalStops} stops) from ${data.sourceHost || 'OSM'}`, 4500);
     } catch (err) {
       console.error(err);
       state.syncStatus = 'err';
@@ -803,6 +889,7 @@
         if (d.journal) { state.journal = d.journal; saveJSON(LS_JOURNAL, state.journal); }
         if (d.hazards) { state.hazards = d.hazards; saveJSON(LS_HAZARDS, state.hazards); }
         if (d.osmCache) { state.osmCache = d.osmCache; await window.OsmSync.saveCache(d.osmCache); }
+        ensureVisibleSelection();
         renderAll(true); renderNotes();
         toast('Backup imported cleanly!');
       } catch { toast('Invalid backup JSON file.'); }
@@ -860,11 +947,14 @@
 
     initMap();
     state.osmCache = await window.OsmSync.loadCache();
+    ensureVisibleSelection();
     renderAll(Boolean(state.osmCache));
     renderFlashcard(); renderQuiz(); renderNotes();
 
     const staleMs = 14 * 24 * 60 * 60 * 1000;
-    const isStale = !state.osmCache || (Date.now() - new Date(state.osmCache.syncedAt).getTime() > staleMs);
+    const cs = cacheStats(state.osmCache);
+    const isIncomplete = !state.osmCache || cs.dirsWithSegs < 12 || cs.totalStops === 0;
+    const isStale = isIncomplete || (Date.now() - new Date(state.osmCache.syncedAt).getTime() > staleMs);
     if (isStale && navigator.onLine) runSync(false);
 
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
