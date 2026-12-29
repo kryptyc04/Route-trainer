@@ -10,14 +10,28 @@
     'https://overpass.private.coffee/api/interpreter'
   ];
 
-  // Single combined query for all 6 routes in West Midlands + Cannock corridor
-  const OVERPASS_QUERY = `[out:json][timeout:45];
-rel["type"="route"]["route"="bus"]["ref"~"^(51|[Xx]51|936|937|997|998)$"](52.46,-2.08,52.72,-1.78)->.r;
+  const BBOX = '52.46,-2.08,52.72,-1.78';
+
+  function buildCombinedQuery() {
+    return `[out:json][timeout:45];
+rel["type"="route"]["route"="bus"]["ref"~"^ *(51|[Xx]51|936|937|997|998) *$"](${BBOX})->.r;
 .r out geom;
 node(r.r)->.n;
 .n out body;
 way(r.r:"platform")->.wp;
 .wp out center tags;`;
+  }
+
+  function buildSingleRouteQuery(ref) {
+    const refPat = ref === 'X51' ? '[Xx]51' : ref;
+    return `[out:json][timeout:30];
+rel["type"="route"]["route"="bus"]["ref"~"^ *${refPat} *$"](${BBOX})->.r;
+.r out geom;
+node(r.r);
+out body;
+way(r.r:"platform");
+out center tags;`;
+  }
 
   function haversineM(lat1, lon1, lat2, lon2) {
     const R = 6371000;
@@ -99,41 +113,40 @@ way(r.r:"platform")->.wp;
     try { localStorage.removeItem(DB_STORE + ':' + CACHE_KEY); } catch {}
   }
 
-  async function fetchOverpass(query, onStatus) {
-    let lastErr = null;
-    for (let i = 0; i < OVERPASS_ENDPOINTS.length; i++) {
-      const url = OVERPASS_ENDPOINTS[i];
-      const host = new URL(url).hostname;
-      if (onStatus) onStatus(`Querying ${host}…`);
-      const controller = new AbortController();
-      const timeoutMs = i === 0 ? 45000 : 55000;
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-          body: 'data=' + encodeURIComponent(query),
-          signal: controller.signal
-        });
-        clearTimeout(timer);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status} from ${host}`);
-        const json = await resp.json();
-        if (json.remark && /runtime error|timeout|memory|busy|too many|aborted|exceeded/i.test(json.remark)) {
-          throw new Error(`Overpass error (${host}): ${json.remark}`);
-        }
-        if (!Array.isArray(json.elements)) throw new Error(`Unexpected JSON from ${host}`);
-        if (json.elements.length === 0) {
-          const extra = json.remark ? ` (${json.remark})` : '';
-          throw new Error(`Empty response from ${host}${extra}`);
-        }
-        return { json, sourceHost: host };
-      } catch (err) {
-        clearTimeout(timer);
-        lastErr = err;
-        console.warn('Overpass mirror failed:', url, err);
+  async function postOverpass(url, query, timeoutMs) {
+    const host = new URL(url).hostname;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+        body: 'data=' + encodeURIComponent(query),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} from ${host}`);
+      const json = await resp.json();
+      if (json.remark && /runtime error|timeout|memory|busy|too many|aborted|exceeded/i.test(json.remark)) {
+        throw new Error(`Overpass remark (${host}): ${json.remark}`);
+      }
+      if (!Array.isArray(json.elements)) throw new Error(`Unexpected JSON from ${host}`);
+      return { json, host };
+    } catch (err) {
+      clearTimeout(timer);
+      throw err;
+    }
+  }
+
+  function geomCenter(geometry) {
+    if (!Array.isArray(geometry) || !geometry.length) return null;
+    let sumLat = 0, sumLon = 0, n = 0;
+    for (const g of geometry) {
+      if (g && typeof g.lat === 'number' && typeof g.lon === 'number') {
+        sumLat += g.lat; sumLon += g.lon; n++;
       }
     }
-    throw lastErr || new Error('All Overpass mirrors unavailable');
+    return n ? { lat: sumLat / n, lon: sumLon / n } : null;
   }
 
   function extractRoadSegments(members) {
@@ -190,11 +203,17 @@ way(r.r:"platform")->.wp;
     const platforms = [];
     const stopPositions = [];
     const otherNodes = [];
+    let rawNodeMembers = 0;
+    let rawWayPlatMembers = 0;
+    const rolesSeen = new Set();
 
     for (const m of (members || [])) {
       const role = String(m.role || '').toLowerCase();
+      rolesSeen.add(role || '(empty)');
       if (m.type === 'node') {
-        const full = nodeMap.get(m.ref);
+        rawNodeMembers++;
+        const refId = Number(m.ref);
+        const full = nodeMap.get(refId) || nodeMap.get(m.ref);
         const lat = typeof m.lat === 'number' ? m.lat : (full && full.lat);
         const lon = typeof m.lon === 'number' ? m.lon : (full && full.lon);
         const tags = (full && full.tags) || {};
@@ -213,11 +232,14 @@ way(r.r:"platform")->.wp;
         else if (role.includes('stop')) stopPositions.push(item);
         else if (item.highway === 'bus_stop' || item.pt === 'platform' || item.pt === 'stop_position') otherNodes.push(item);
       } else if (m.type === 'way' && role.includes('platform')) {
-        const wp = wayPlatMap.get(m.ref);
-        if (wp && wp.center) {
-          const tags = wp.tags || {};
+        rawWayPlatMembers++;
+        const refId = Number(m.ref);
+        const wp = wayPlatMap.get(refId) || wayPlatMap.get(m.ref);
+        const center = (wp && wp.center) || geomCenter(m.geometry);
+        if (center) {
+          const tags = (wp && wp.tags) || {};
           platforms.push({
-            osmId: 'w' + m.ref, lat: wp.center.lat, lon: wp.center.lon, role,
+            osmId: 'w' + m.ref, lat: center.lat, lon: center.lon, role,
             name: tags.name || tags['naptan:CommonName'] || '',
             stand: tags.local_ref || tags.ref || tags['naptan:Indicator'] || '',
             atco: tags['naptan:AtcoCode'] || '',
@@ -289,15 +311,28 @@ way(r.r:"platform")->.wp;
       const ln = s.name.toLowerCase();
       s.timing = (i === 0 || i === clean.length - 1 || timingKeys.some(k => ln.includes(k)));
     });
-    return clean;
+    return {
+      stops: clean,
+      rawNodeMembers,
+      rawWayPlatMembers,
+      platCount: platforms.length,
+      stopPosCount: stopPositions.length,
+      otherNodeCount: otherNodes.length,
+      roles: Array.from(rolesSeen).slice(0, 6)
+    };
   }
 
-  function classifyDirection(rel, stops, segments) {
+  function classifyDirection(rel, stops, segments, refRaw) {
     const tags = rel.tags || {};
     const fromTxt = String(tags.from || '').toLowerCase();
     const toTxt = String(tags.to || '').toLowerCase();
     if (fromTxt.includes('birmingham') && !toTxt.includes('birmingham')) return 'outbound';
     if (toTxt.includes('birmingham') && !fromTxt.includes('birmingham')) return 'inbound';
+
+    const fb = window.ROUTES_FALLBACK[refRaw] || {};
+    const kws = fb.destKeywords || [];
+    if (kws.some(k => toTxt.includes(k)) && !kws.some(k => fromTxt.includes(k))) return 'outbound';
+    if (kws.some(k => fromTxt.includes(k)) && !kws.some(k => toTxt.includes(k))) return 'inbound';
 
     let pStart = null, pEnd = null;
     if (stops.length >= 2) { pStart = stops[0]; pEnd = stops[stops.length - 1]; }
@@ -331,6 +366,132 @@ way(r.r:"platform")->.wp;
     return (minBham < 4500 || minWalsall < 4500);
   }
 
+  function countSegPts(segments) {
+    return (segments || []).reduce((acc, s) => acc + s.length, 0);
+  }
+
+  function routeQuality(r) {
+    if (!r) return -1;
+    const stopLen = (r.stops || []).length;
+    const pts = countSegPts(r.segments);
+    return (stopLen >= 2 ? 100000 : 0) + stopLen * 100 + (pts >= 20 ? 5000 : 0) + Math.min(pts, 4000);
+  }
+
+  function summarizeRoutes(routesObj) {
+    let dirs = 0, dirsWithSegs = 0, dirsWithStops = 0, totalStops = 0;
+    for (const ref of window.ROUTE_ORDER) {
+      for (const dir of ['outbound', 'inbound']) {
+        const r = routesObj && routesObj[ref] && routesObj[ref][dir];
+        if (!r) continue;
+        dirs++;
+        if (r.segments && r.segments.length) dirsWithSegs++;
+        if (r.stops && r.stops.length) { dirsWithStops++; totalStops += r.stops.length; }
+      }
+    }
+    return { dirs, dirsWithSegs, dirsWithStops, totalStops };
+  }
+
+  function parseOverpassResponse(json, sourceHost) {
+    const nodeMap = new Map();
+    const wayPlatMap = new Map();
+    const rels = [];
+    for (const el of (json.elements || [])) {
+      if (el.type === 'node') nodeMap.set(Number(el.id), el);
+      else if (el.type === 'way') wayPlatMap.set(Number(el.id), el);
+      else if (el.type === 'relation') rels.push(el);
+    }
+
+    const candidates = {};
+    for (const ref of window.ROUTE_ORDER) candidates[ref] = { outbound: [], inbound: [] };
+
+    const skipped = { refMismatch: 0, outsideCorridor: 0, noDir: 0 };
+    const perRelSample = [];
+
+    for (const rel of rels) {
+      const tags = rel.tags || {};
+      const refRaw = String(tags.ref || '').trim().toUpperCase();
+      if (!candidates[refRaw]) { skipped.refMismatch++; continue; }
+
+      const stopInfo = extractOrderedStops(rel.members, nodeMap, wayPlatMap);
+      const stops = stopInfo.stops;
+      const segments = extractRoadSegments(rel.members);
+      if (!nearCorridor(stops, segments)) { skipped.outsideCorridor++; continue; }
+
+      const dir = classifyDirection(rel, stops, segments, refRaw);
+      if (!dir) { skipped.noDir++; continue; }
+
+      const fb = window.ROUTES_FALLBACK[refRaw] || {};
+      const metaText = `${tags.name || ''} ${tags.from || ''} ${tags.to || ''} ${tags.via || ''}`.toLowerCase();
+      const opText = `${tags.operator || ''} ${tags.network || ''}`.toLowerCase();
+      const totalPts = countSegPts(segments);
+
+      let score = stops.length * 4 + Math.min(totalPts, 1500) * 0.25;
+      if (/west midlands|national express|nxwm|tfwm|wm bus/.test(opText)) score += 600;
+      if (metaText.includes('birmingham')) score += 300;
+      if ((fb.destKeywords || []).some(k => metaText.includes(k))) score += 450;
+      if (/school|short|depot/.test(metaText)) score -= 500;
+      if (stops.length < 8 && refRaw !== 'X51') score -= 400;
+
+      perRelSample.push(
+        `${refRaw}/${dir[0]} rel:${rel.id} stops:${stops.length} (nMem:${stopInfo.rawNodeMembers},wPlat:${stopInfo.rawWayPlatMembers},p:${stopInfo.platCount},s:${stopInfo.stopPosCount}) segs:${segments.length}`
+      );
+
+      candidates[refRaw][dir].push({
+        relId: rel.id, from: tags.from || '', to: tags.to || '',
+        operator: tags.operator || 'West Midlands Bus',
+        stops, segments, totalPts, score
+      });
+    }
+
+    const routes = {};
+    for (const ref of window.ROUTE_ORDER) {
+      routes[ref] = {};
+      for (const dir of ['outbound', 'inbound']) {
+        const list = candidates[ref][dir].sort((a, b) => b.score - a.score);
+        if (list.length > 0) {
+          const best = list[0];
+          routes[ref][dir] = {
+            relId: best.relId, from: best.from, to: best.to, operator: best.operator,
+            stops: best.stops, segments: best.segments,
+            geometrySource: best.totalPts >= 20 ? 'osm' : 'none'
+          };
+        }
+      }
+    }
+
+    return {
+      routes,
+      osmBase: (json.osm3s && json.osm3s.timestamp_osm_base) || '',
+      sourceHost,
+      stats: {
+        host: sourceHost,
+        elements: (json.elements || []).length,
+        nodes: nodeMap.size,
+        ways: wayPlatMap.size,
+        rels: rels.length,
+        skipped,
+        remark: json.remark || '',
+        sample: perRelSample.slice(0, 16)
+      }
+    };
+  }
+
+  function mergeInto(targetRoutes, incomingRoutes) {
+    let improved = 0;
+    for (const ref of window.ROUTE_ORDER) {
+      if (!targetRoutes[ref]) targetRoutes[ref] = {};
+      for (const dir of ['outbound', 'inbound']) {
+        const cur = targetRoutes[ref][dir];
+        const inc = incomingRoutes && incomingRoutes[ref] && incomingRoutes[ref][dir];
+        if (inc && routeQuality(inc) > routeQuality(cur)) {
+          targetRoutes[ref][dir] = inc;
+          improved++;
+        }
+      }
+    }
+    return improved;
+  }
+
   async function snapWithOSRM(stops) {
     if (!stops || stops.length < 2) return [];
     const maxPts = 90;
@@ -359,83 +520,84 @@ way(r.r:"platform")->.wp;
     }
   }
 
-  function parseOverpassResponse(json, sourceHost) {
-    const nodeMap = new Map();
-    const wayPlatMap = new Map();
-    const rels = [];
-    for (const el of (json.elements || [])) {
-      if (el.type === 'node') nodeMap.set(el.id, el);
-      else if (el.type === 'way') wayPlatMap.set(el.id, el);
-      else if (el.type === 'relation') rels.push(el);
-    }
+  async function syncAll(onStatus) {
+    const mergedRoutes = {};
+    const attempts = [];
+    const hostsUsed = new Set();
+    let osmBase = '';
+    let lastErr = null;
+    let firstGoodStats = null;
 
-    const candidates = {};
-    for (const ref of window.ROUTE_ORDER) candidates[ref] = { outbound: [], inbound: [] };
+    // 1. Try combined query across BOTH mirrors (don't stop early on a partial / 0-stop reply)
+    for (let i = 0; i < OVERPASS_ENDPOINTS.length; i++) {
+      const url = OVERPASS_ENDPOINTS[i];
+      const host = new URL(url).hostname;
+      if (onStatus) onStatus(`Querying ${host}…`);
+      try {
+        const { json } = await postOverpass(url, buildCombinedQuery(), i === 0 ? 40000 : 50000);
+        const parsed = parseOverpassResponse(json, host);
+        const s = summarizeRoutes(parsed.routes);
+        attempts.push(
+          `${host} combined: el=${parsed.stats.elements} (n=${parsed.stats.nodes},w=${parsed.stats.ways},r=${parsed.stats.rels}) -> ${s.dirsWithSegs}/12 lines, ${s.totalStops} stops`
+        );
+        if (parsed.osmBase && !osmBase) osmBase = parsed.osmBase;
+        if (!firstGoodStats || parsed.stats.nodes > firstGoodStats.nodes) firstGoodStats = parsed.stats;
+        if (mergeInto(mergedRoutes, parsed.routes) > 0) hostsUsed.add(host);
 
-    for (const rel of rels) {
-      const tags = rel.tags || {};
-      const refRaw = String(tags.ref || '').trim().toUpperCase();
-      if (!candidates[refRaw]) continue;
-
-      const stops = extractOrderedStops(rel.members, nodeMap, wayPlatMap);
-      const segments = extractRoadSegments(rel.members);
-      if (!nearCorridor(stops, segments)) continue;
-
-      const dir = classifyDirection(rel, stops, segments);
-      if (!dir) continue;
-
-      const fb = window.ROUTES_FALLBACK[refRaw] || {};
-      const metaText = `${tags.name || ''} ${tags.from || ''} ${tags.to || ''} ${tags.via || ''}`.toLowerCase();
-      const opText = `${tags.operator || ''} ${tags.network || ''}`.toLowerCase();
-      const totalPts = segments.reduce((acc, s) => acc + s.length, 0);
-
-      let score = stops.length * 4 + Math.min(totalPts, 1500) * 0.25;
-      if (/west midlands|national express|nxwm|tfwm|wm bus/.test(opText)) score += 600;
-      if (metaText.includes('birmingham')) score += 300;
-      if ((fb.destKeywords || []).some(k => metaText.includes(k))) score += 450;
-      if (/school|short|depot/.test(metaText)) score -= 500;
-      if (stops.length < 8 && refRaw !== 'X51') score -= 400;
-
-      candidates[refRaw][dir].push({
-        relId: rel.id, from: tags.from || '', to: tags.to || '',
-        operator: tags.operator || 'West Midlands Bus',
-        stops, segments, totalPts, score
-      });
-    }
-
-    const result = {
-      syncedAt: new Date().toISOString(),
-      osmBase: (json.osm3s && json.osm3s.timestamp_osm_base) || '',
-      sourceHost,
-      routes: {}
-    };
-
-    for (const ref of window.ROUTE_ORDER) {
-      result.routes[ref] = {};
-      for (const dir of ['outbound', 'inbound']) {
-        const list = candidates[ref][dir].sort((a, b) => b.score - a.score);
-        if (list.length > 0) {
-          const best = list[0];
-          result.routes[ref][dir] = {
-            relId: best.relId, from: best.from, to: best.to, operator: best.operator,
-            stops: best.stops, segments: best.segments,
-            geometrySource: best.totalPts >= 20 ? 'osm' : 'none'
-          };
-        }
+        const total = summarizeRoutes(mergedRoutes);
+        if (total.dirsWithSegs === 12 && total.dirsWithStops === 12) break;
+      } catch (err) {
+        lastErr = err;
+        attempts.push(`${host} combined ERR: ${err.message}`);
+        console.warn('Overpass mirror failed:', url, err);
       }
     }
-    return result;
-  }
 
-  async function syncAll(onStatus) {
-    const { json, sourceHost } = await fetchOverpass(OVERPASS_QUERY, onStatus);
-    if (onStatus) onStatus('Parsing road geometry & all stops…');
-    const parsed = parseOverpassResponse(json, sourceHost);
+    // 2. Per-route fallback for any route missing a direction or missing stops
+    const missingRefs = window.ROUTE_ORDER.filter(ref => {
+      const rOut = mergedRoutes[ref] && mergedRoutes[ref].outbound;
+      const rIn = mergedRoutes[ref] && mergedRoutes[ref].inbound;
+      const okOut = rOut && rOut.segments && rOut.segments.length && rOut.stops && rOut.stops.length >= 2;
+      const okIn = rIn && rIn.segments && rIn.segments.length && rIn.stops && rIn.stops.length >= 2;
+      return !(okOut && okIn);
+    });
 
+    if (missingRefs.length > 0 && missingRefs.length <= 6) {
+      for (const ref of missingRefs) {
+        if (onStatus) onStatus(`Retrying route ${ref} individually…`);
+        let gotBetter = false;
+        for (const url of OVERPASS_ENDPOINTS) {
+          const host = new URL(url).hostname;
+          try {
+            const { json } = await postOverpass(url, buildSingleRouteQuery(ref), 30000);
+            const parsed = parseOverpassResponse(json, host);
+            const s = summarizeRoutes(parsed.routes);
+            if (parsed.osmBase && !osmBase) osmBase = parsed.osmBase;
+            if (parsed.stats.sample.length) {
+              firstGoodStats = firstGoodStats || parsed.stats;
+            }
+            const inc = mergeInto(mergedRoutes, parsed.routes);
+            attempts.push(`${host} ref=${ref}: el=${parsed.stats.elements} (n=${parsed.stats.nodes},r=${parsed.stats.rels}) -> ${s.dirsWithSegs} lines, ${s.totalStops} stops`);
+            if (inc > 0) { hostsUsed.add(host); gotBetter = true; }
+            const rOut = mergedRoutes[ref] && mergedRoutes[ref].outbound;
+            const rIn = mergedRoutes[ref] && mergedRoutes[ref].inbound;
+            if (rOut && rIn && rOut.stops.length >= 2 && rIn.stops.length >= 2 && rOut.segments.length && rIn.segments.length) {
+              break;
+            }
+          } catch (err) {
+            lastErr = err;
+            attempts.push(`${host} ref=${ref} ERR: ${err.message}`);
+          }
+        }
+        if (!gotBetter) continue;
+      }
+    }
+
+    // 3. Road-snap with OSRM for any direction that has stops but no OSM line geometry
     for (const ref of window.ROUTE_ORDER) {
       for (const dir of ['outbound', 'inbound']) {
-        const r = parsed.routes[ref] && parsed.routes[ref][dir];
-        if (r && r.stops.length >= 2 && r.geometrySource !== 'osm') {
+        const r = mergedRoutes[ref] && mergedRoutes[ref][dir];
+        if (r && r.stops && r.stops.length >= 2 && r.geometrySource !== 'osm') {
           if (onStatus) onStatus(`Snapping ${ref} (${dir}) to roads via OSRM…`);
           const snapped = await snapWithOSRM(r.stops);
           if (snapped.length) { r.segments = snapped; r.geometrySource = 'osrm'; }
@@ -443,36 +605,45 @@ way(r.r:"platform")->.wp;
       }
     }
 
-    let matchedRoutes = 0;
-    let routesWithStops = 0;
-    let routesWithLines = 0;
-    for (const ref of window.ROUTE_ORDER) {
-      for (const dir of ['outbound', 'inbound']) {
-        const r = parsed.routes[ref] && parsed.routes[ref][dir];
-        if (!r) continue;
-        matchedRoutes++;
-        if (r.stops && r.stops.length > 0) routesWithStops++;
-        if (r.segments && r.segments.length > 0) routesWithLines++;
-      }
-    }
-
-    if (routesWithLines === 0) {
-      const relCount = json.elements.filter(e => e.type === 'relation').length;
-      const remarkTxt = json.remark ? ` | remark: ${json.remark}` : '';
+    const finalSum = summarizeRoutes(mergedRoutes);
+    if (finalSum.dirsWithSegs === 0 && finalSum.dirsWithStops === 0) {
       throw new Error(
-        `No road lines parsed from ${sourceHost} (elements=${json.elements.length}, rels=${relCount}, matched=${matchedRoutes}, stopRoutes=${routesWithStops}${remarkTxt})`
+        `No OSM routes parsed. ${attempts.slice(0, 3).join(' | ') || (lastErr && lastErr.message) || ''}`
       );
     }
 
-    const saved = await idbSet(CACHE_KEY, parsed);
-    if (!saved) {
-      console.warn('Could not persist OSM cache to IndexedDB or localStorage');
-    }
-    return parsed;
+    const result = {
+      syncedAt: new Date().toISOString(),
+      osmBase,
+      sourceHost: Array.from(hostsUsed).join(', ') || 'overpass',
+      routes: mergedRoutes,
+      debug: {
+        attempts,
+        skipped: firstGoodStats ? firstGoodStats.skipped : {},
+        sample: firstGoodStats ? firstGoodStats.sample : [],
+        remark: firstGoodStats ? firstGoodStats.remark : ''
+      }
+    };
+
+    const saved = await idbSet(CACHE_KEY, result);
+    if (!saved) console.warn('Could not persist OSM cache to IndexedDB or localStorage');
+    return result;
   }
 
   function sliceX51AtWalsall(stops, segments, dir) {
-    if (!stops || !stops.length) return { stops: [], segments: segments || [] };
+    if (!stops || !stops.length) {
+      const maxLat = WALSALL.lat + 0.004;
+      const subSegs = [];
+      for (const seg of (segments || [])) {
+        const kept = [];
+        for (const pt of seg) {
+          if (pt[0] <= maxLat) kept.push(pt);
+          else if (kept.length >= 2) { subSegs.push(kept.slice()); kept.length = 0; }
+        }
+        if (kept.length >= 2) subSegs.push(kept);
+      }
+      return { stops: [], segments: subSegs.length ? subSegs : (segments || []) };
+    }
     let wIdx = -1, bestD = Infinity;
     stops.forEach((s, i) => {
       const d = haversineM(s.lat, s.lon, WALSALL.lat, WALSALL.lon);
