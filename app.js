@@ -13,7 +13,7 @@
     dir: 'outbound',
     stopFilter: 'all',
     showNumbers: 'auto',
-    x51Mode: 'walsall',
+    x51Mode: 'full',
     basemap: localStorage.getItem(LS_BASEMAP) || 'dark',
     syncStatus: 'idle',
     syncMessage: '',
@@ -90,13 +90,8 @@
     const hasCachedStops = cached && Array.isArray(cached.stops) && cached.stops.length >= 2;
     const hasLiveSegs = cached && Array.isArray(cached.segments) && cached.segments.length > 0;
     if (hasCachedStops || hasLiveSegs) {
-      let stops = hasCachedStops ? cached.stops : (fb[dir] || []).map(s => ({ ...s }));
-      let segments = hasLiveSegs ? cached.segments : [];
-      if (ref === 'X51' && state.x51Mode === 'walsall') {
-        const sliced = window.OsmSync.sliceX51AtWalsall(stops, segments, dir);
-        stops = sliced.stops;
-        segments = sliced.segments;
-      }
+      const stops = hasCachedStops ? cached.stops : (fb[dir] || []).map(s => ({ ...s }));
+      const segments = hasLiveSegs ? cached.segments : [];
       const gpsCount = stops.filter(hasLatLon).length;
       const src = cached.geometrySource || 'none';
       return {
@@ -344,7 +339,7 @@
     const banner = document.getElementById('mapBanner');
     const infoBox = document.getElementById('mapInfoBox');
     const x51Row = document.getElementById('x51ToggleRow');
-    if (x51Row) x51Row.classList.toggle('show', state.selectedRoute === 'X51');
+    if (x51Row) x51Row.classList.remove('show');
 
     const refs = activeRouteRefs();
     let totalStops = 0, learnedStops = 0, gpsStops = 0, osmExact = 0, osmShared = 0, osrmSnapped = 0;
@@ -367,7 +362,9 @@
       syncText.textContent = state.syncMessage || 'Syncing OSM…';
     } else if (totalLines === refs.length && refs.length > 0 && gpsStops > 0) {
       syncPill.classList.add('live');
-      const kind = osrmSnapped > 0 ? 'OSM + OSRM' : (osmShared > 0 ? 'OSM Shared' : 'OSM Exact');
+      const kind = refs.length === 1
+        ? (osrmSnapped > 0 ? 'OSRM Road' : (osmShared > 0 ? 'OSM Shared' : 'OSM Exact'))
+        : 'OSM + OSRM';
       syncText.textContent = `${kind} · ${gpsStops}/${totalStops} GPS stops`;
     } else if (totalLines > 0) {
       syncPill.classList.add('live');
@@ -419,7 +416,7 @@
           : (p.source === 'osrm' ? 'OSRM road-snapped line via real NaPTAN stops' : 'Offline stop list backup'));
       const stopLabel = p.stopSource === 'osm_rel'
         ? `${p.gpsCount}/${p.stops.length} OSM relation stops`
-        : `${p.gpsCount}/${p.stops.length} stops matched to NaPTAN/OSM GPS`;
+        : `${p.gpsCount}/${p.stops.length} stops matched in route order`;
       infoBox.innerHTML =
         `<strong>${ref} · ${escHtml(fb.title)}</strong> (${state.dir === 'outbound' ? 'Outbound from B\'ham' : 'Inbound to B\'ham'})<br>` +
         `Via: ${escHtml(fb.via)}<br>` +
@@ -568,7 +565,7 @@
         : `Showing built-in verified stop list. Tap <strong>Sync Live OSM</strong> on the Map tab to download exact road geometry, GPS coordinates &amp; ATCO codes.`;
     } else if (anyMissingGps && state.osmCache) {
       warnEl.style.display = 'block';
-      warnEl.innerHTML = `Some stops tagged <strong>No GPS</strong> didn't match a NaPTAN node name automatically. Tap <strong>Copy Debug</strong> on the Install tab if you want those names matched too.`;
+      warnEl.innerHTML = `Some stops tagged <strong>No GPS</strong> didn't match an OSM/NaPTAN stop name automatically. Tap <strong>Copy Debug</strong> on the Install tab to inspect any remaining gaps.`;
     } else {
       warnEl.style.display = 'none';
     }
@@ -651,10 +648,10 @@
     const cs = cacheStats(state.osmCache);
     const dbg = state.osmCache.debug || {};
     const lines = [
-      `Walsall Trainer Debug v2`,
+      `Walsall Trainer Debug v3`,
       `Host: ${state.osmCache.sourceHost || 'unknown'}`,
       `Synced: ${state.osmCache.syncedAt || ''}`,
-      `StopPool: ${dbg.stopPoolCount || 0} nodes`,
+      `StopPool: ${dbg.stopPoolCount || 0} stops/platforms`,
       `Lines: ${cs.dirsWithSegs}/12 (osm:${cs.osmExact} shared:${cs.osmShared} osrm:${cs.osrmSnapped}) | GPS Stops: ${cs.gpsStops}/${cs.totalStops}`
     ];
     for (const ref of window.ROUTE_ORDER) {
@@ -666,6 +663,14 @@
         }
       }
     }
+    if (dbg.rejectedRels && dbg.rejectedRels.length) {
+      lines.push('--- Rejected Relations ---');
+      lines.push(...dbg.rejectedRels);
+    }
+    if (dbg.orderStats && dbg.orderStats.length) {
+      lines.push('--- Order Stats ---');
+      lines.push(...dbg.orderStats);
+    }
     if (dbg.attempts && dbg.attempts.length) {
       lines.push('--- Attempts ---');
       lines.push(...dbg.attempts);
@@ -673,6 +678,12 @@
     if (dbg.unmatched && dbg.unmatched.length) {
       lines.push('--- Unmatched Sample ---');
       lines.push(...dbg.unmatched);
+    }
+    if (dbg.bhamSample && dbg.bhamSample.length) {
+      lines.push(`BHAM 320m: ${dbg.bhamSample.join(' | ')}`);
+    }
+    if (dbg.walsallSample && dbg.walsallSample.length) {
+      lines.push(`WALSALL 320m: ${dbg.walsallSample.join(' | ')}`);
     }
     return lines.join('\n');
   }
@@ -834,7 +845,6 @@
   function syncDirectionButtons() {
     document.querySelectorAll('[data-dir]').forEach(b => b.classList.toggle('active', b.dataset.dir === state.dir));
     document.querySelectorAll('[data-filter]').forEach(b => b.classList.toggle('active', b.dataset.filter === state.stopFilter));
-    document.querySelectorAll('[data-x51]').forEach(b => b.classList.toggle('active', b.dataset.x51 === state.x51Mode));
     document.querySelectorAll('[data-num]').forEach(b => b.classList.toggle('active', b.dataset.num === state.showNumbers));
   }
 
@@ -890,7 +900,6 @@
     document.querySelectorAll('[data-filter]').forEach(b => b.addEventListener('click', () => {
       state.stopFilter = b.dataset.filter; syncDirectionButtons(); renderStopMarkersOnly(); renderStopsList();
     }));
-    document.querySelectorAll('[data-x51]').forEach(b => b.addEventListener('click', () => { state.x51Mode = b.dataset.x51; renderAll(true); }));
     document.querySelectorAll('[data-num]').forEach(b => b.addEventListener('click', () => {
       state.showNumbers = b.dataset.num; syncDirectionButtons(); renderStopMarkersOnly();
     }));
@@ -936,7 +945,8 @@
 
     const staleMs = 14 * 24 * 60 * 60 * 1000;
     const cs = cacheStats(state.osmCache);
-    const isIncomplete = !state.osmCache || cs.dirsWithSegs < 12 || cs.gpsStops === 0;
+    const outOfDateSchema = !state.osmCache || state.osmCache.cacheVersion !== window.OsmSync.CACHE_VERSION;
+    const isIncomplete = outOfDateSchema || cs.dirsWithSegs < 12 || cs.gpsStops === 0;
     const isStale = isIncomplete || (Date.now() - new Date(state.osmCache.syncedAt).getTime() > staleMs);
     if (isStale && navigator.onLine) runSync(false);
 
