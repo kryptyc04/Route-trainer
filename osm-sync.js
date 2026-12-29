@@ -1,4 +1,3 @@
-
 (function () {
   const DB_NAME = 'WalsallRoutesV5DB';
   const DB_STORE = 'cache';
@@ -107,7 +106,7 @@ way(r.r:"platform")->.wp;
       const host = new URL(url).hostname;
       if (onStatus) onStatus(`Querying ${host}…`);
       const controller = new AbortController();
-      const timeoutMs = i === 0 ? 28000 : 35000;
+      const timeoutMs = i === 0 ? 45000 : 55000;
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const resp = await fetch(url, {
@@ -119,10 +118,14 @@ way(r.r:"platform")->.wp;
         clearTimeout(timer);
         if (!resp.ok) throw new Error(`HTTP ${resp.status} from ${host}`);
         const json = await resp.json();
-        if (json.remark && /runtime error|timeout/i.test(json.remark)) {
-          throw new Error(`Overpass runtime error: ${json.remark}`);
+        if (json.remark && /runtime error|timeout|memory|busy|too many|aborted|exceeded/i.test(json.remark)) {
+          throw new Error(`Overpass error (${host}): ${json.remark}`);
         }
-        if (!Array.isArray(json.elements)) throw new Error('Unexpected Overpass JSON');
+        if (!Array.isArray(json.elements)) throw new Error(`Unexpected JSON from ${host}`);
+        if (json.elements.length === 0) {
+          const extra = json.remark ? ` (${json.remark})` : '';
+          throw new Error(`Empty response from ${host}${extra}`);
+        }
         return { json, sourceHost: host };
       } catch (err) {
         clearTimeout(timer);
@@ -439,7 +442,32 @@ way(r.r:"platform")->.wp;
         }
       }
     }
-    await idbSet(CACHE_KEY, parsed);
+
+    let matchedRoutes = 0;
+    let routesWithStops = 0;
+    let routesWithLines = 0;
+    for (const ref of window.ROUTE_ORDER) {
+      for (const dir of ['outbound', 'inbound']) {
+        const r = parsed.routes[ref] && parsed.routes[ref][dir];
+        if (!r) continue;
+        matchedRoutes++;
+        if (r.stops && r.stops.length > 0) routesWithStops++;
+        if (r.segments && r.segments.length > 0) routesWithLines++;
+      }
+    }
+
+    if (routesWithLines === 0) {
+      const relCount = json.elements.filter(e => e.type === 'relation').length;
+      const remarkTxt = json.remark ? ` | remark: ${json.remark}` : '';
+      throw new Error(
+        `No road lines parsed from ${sourceHost} (elements=${json.elements.length}, rels=${relCount}, matched=${matchedRoutes}, stopRoutes=${routesWithStops}${remarkTxt})`
+      );
+    }
+
+    const saved = await idbSet(CACHE_KEY, parsed);
+    if (!saved) {
+      console.warn('Could not persist OSM cache to IndexedDB or localStorage');
+    }
     return parsed;
   }
 
