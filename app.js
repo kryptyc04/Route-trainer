@@ -1,4 +1,3 @@
-
 (function () {
   const LS_LEARNED = 'wcrt_v5_learned';
   const LS_STOP_NOTES = 'wcrt_v5_stop_notes';
@@ -65,10 +64,12 @@
   function getRoutePayload(ref, dir) {
     const fb = window.ROUTES_FALLBACK[ref];
     const cached = state.osmCache && state.osmCache.routes && state.osmCache.routes[ref] && state.osmCache.routes[ref][dir];
-    if (cached && Array.isArray(cached.stops) && cached.stops.length >= 2) {
-      let stops = cached.stops;
-      let segments = cached.segments || [];
-      if (ref === 'X51' && state.x51Mode === 'walsall') {
+    const hasLiveStops = cached && Array.isArray(cached.stops) && cached.stops.length >= 2;
+    const hasLiveSegs = cached && Array.isArray(cached.segments) && cached.segments.length > 0;
+    if (hasLiveStops || hasLiveSegs) {
+      let stops = hasLiveStops ? cached.stops : (fb[dir] || []).map(s => ({ ...s }));
+      let segments = hasLiveSegs ? cached.segments : [];
+      if (hasLiveStops && ref === 'X51' && state.x51Mode === 'walsall') {
         const sliced = window.OsmSync.sliceX51AtWalsall(stops, segments, dir);
         stops = sliced.stops;
         segments = sliced.segments;
@@ -77,7 +78,8 @@
         ref, dir, color: fb.color, stops, segments,
         source: cached.geometrySource === 'osm' ? 'osm' : (cached.geometrySource === 'osrm' ? 'osrm' : 'osm_no_geom'),
         relId: cached.relId || null,
-        hasCoords: true, complete: true
+        hasCoords: Boolean(hasLiveStops),
+        complete: hasLiveStops ? true : Boolean(fb[dir + 'Complete'])
       };
     }
     return {
@@ -332,6 +334,9 @@
     } else if (osmExact + osrmSnapped === refs.length && refs.length > 0) {
       syncPill.classList.add('live');
       syncText.textContent = `Road-Snapped · ${totalStops} stops`;
+    } else if (osmExact + osrmSnapped > 0) {
+      syncPill.classList.add('live');
+      syncText.textContent = `${osmExact + osrmSnapped}/${refs.length} roads loaded · ${totalStops} stops`;
     } else if (state.syncStatus === 'err') {
       syncPill.classList.add('err');
       syncText.textContent = 'Sync failed · Tap to retry';
@@ -355,9 +360,17 @@
       banner.classList.remove('hidden');
       if (state.syncStatus === 'syncing') {
         banner.innerHTML = `<div>⏳ ${escHtml(state.syncMessage || 'Fetching exact road geometry & all stops from OpenStreetMap…')}</div>`;
-      } else {
+      } else if (state.syncStatus === 'err') {
         banner.innerHTML =
-          `<div>No straight-line shortcuts shown. Connect once to load <strong>exact OSM road lines</strong> &amp; GPS stop pins.</div>` +
+          `<div>⚠️ <strong>${escHtml(state.syncMessage || 'Sync failed')}</strong></div>` +
+          `<button class="mini-btn" id="bannerSyncBtn">Retry</button>`;
+        document.getElementById('bannerSyncBtn').onclick = () => runSync(true);
+      } else {
+        const hint = (refs.length === 1 && state.osmCache)
+          ? ` No road line cached for <strong>${refs[0]}</strong> yet (tap <strong>All 6</strong> or check the <strong>Install</strong> tab).`
+          : '';
+        banner.innerHTML =
+          `<div>No straight-line shortcuts shown. Connect once to load <strong>exact OSM road lines</strong> &amp; GPS stop pins.${hint}</div>` +
           `<button class="mini-btn" id="bannerSyncBtn">Sync</button>`;
         document.getElementById('bannerSyncBtn').onclick = () => runSync(true);
       }
@@ -368,7 +381,7 @@
     if (refs.length === 1) {
       const ref = refs[0], fb = window.ROUTES_FALLBACK[ref], p = getRoutePayload(ref, state.dir);
       const srcLabel = p.source === 'osm'
-        ? `OpenStreetMap exact road ways${p.relId ? ` (rel/${p.relId})` : ''}`
+        ? `OpenStreetMap exact road ways${p.relId ? ` (rel/${p.relId})` : ''}${p.hasCoords ? '' : ' · built-in stops'}`
         : (p.source === 'osrm' ? 'OSRM road-snapped geometry' : 'Offline stop list backup (sync for live road lines)');
       infoBox.innerHTML =
         `<strong>${ref} · ${escHtml(fb.title)}</strong> (${state.dir === 'outbound' ? 'Outbound from B\'ham' : 'Inbound to B\'ham'})<br>` +
@@ -599,22 +612,30 @@
       return;
     }
     let totalStops = 0, exactCount = 0, osrmCount = 0;
+    const detailLines = [];
     for (const ref of window.ROUTE_ORDER) {
       for (const dir of ['outbound', 'inbound']) {
         const r = state.osmCache.routes && state.osmCache.routes[ref] && state.osmCache.routes[ref][dir];
         if (r) {
-          totalStops += (r.stops || []).length;
+          const stLen = (r.stops || []).length;
+          const segLen = (r.segments || []).length;
+          totalStops += stLen;
           if (r.geometrySource === 'osm') exactCount++;
           else if (r.geometrySource === 'osrm') osrmCount++;
+          detailLines.push(`${ref} ${dir === 'outbound' ? 'out' : 'in'} (${segLen} segs, ${stLen} stops)`);
         }
       }
     }
+    const detailHtml = detailLines.length
+      ? `<br>Cached: <code>${escHtml(detailLines.join(' · '))}</code>`
+      : '';
     box.innerHTML =
       `<strong>Live OSM Cache:</strong> Ready for offline use ✓<br>` +
       `Directions synced: <strong>${exactCount} OSM exact</strong> · ${osrmCount} OSRM snapped (of 12)<br>` +
       `Total GPS bus stops cached: <strong>${totalStops}</strong><br>` +
       `Source: <code>${escHtml(state.osmCache.sourceHost || 'OpenStreetMap')}</code> · Synced: ${new Date(state.osmCache.syncedAt).toLocaleString()}` +
-      (state.osmCache.osmBase ? `<br>OSM snapshot: ${escHtml(state.osmCache.osmBase)}` : '');
+      (state.osmCache.osmBase ? `<br>OSM snapshot: ${escHtml(state.osmCache.osmBase)}` : '') +
+      detailHtml;
   }
 
   async function runSync(manual = false) {
@@ -631,13 +652,21 @@
       state.syncStatus = 'live';
       state.syncMessage = '';
       renderAll(true);
-      toast('✓ Exact OSM roads & all bus stops cached offline!');
+      let okDirs = 0, okStops = 0;
+      for (const ref of window.ROUTE_ORDER) {
+        for (const dir of ['outbound', 'inbound']) {
+          const r = data.routes && data.routes[ref] && data.routes[ref][dir];
+          if (r && r.segments && r.segments.length) okDirs++;
+          if (r && r.stops) okStops += r.stops.length;
+        }
+      }
+      toast(`✓ Cached ${okDirs}/12 directions (${okStops} stops) from ${data.sourceHost || 'OSM'}`, 4200);
     } catch (err) {
       console.error(err);
       state.syncStatus = 'err';
       state.syncMessage = err.message || 'Could not reach Overpass API';
       updateMapBannerAndInfo();
-      if (manual) toast('Sync failed — Overpass may be busy or offline. Try again shortly.', 3600);
+      if (manual) toast('Sync error: ' + state.syncMessage, 6000);
     }
   }
 
